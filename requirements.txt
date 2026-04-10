@@ -1,0 +1,4 @@
+django>=5.1
+numpy>=1.26
+opencv-python>=4.10
+python-chess>=1.999

@@ -13,6 +13,8 @@ cap = None
 board = chess.Board()  
 piece_images = {} 
 prev_frame = None
+screen = None
+filename = None
 
 def process_move(changes, squares):
   
@@ -40,8 +42,6 @@ def process_move(changes, squares):
         else:
             print("Invalid move detected.")
             return None
-
-    return None
 
 
 def detect_board(frame):
@@ -205,7 +205,6 @@ def open_fullscreen_window():
                     print("Detected Movement at:", changes)
                     move = process_move(changes, squares)
                     if move:
-                        board.push(chess.Move.from_uci(move))
                         update_pgn(move)
                         update_digital_board()
     
