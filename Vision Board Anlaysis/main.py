@@ -12,6 +12,7 @@ import numpy as np
 import threading
 import time
 from pathlib import Path
+import sys
 
 CAMERA_VIEW_SIZE = 600
 FRAME_ANALYSIS_INTERVAL = 2
@@ -29,6 +30,13 @@ filename = None
 white_player_name = "White"
 black_player_name = "Black"
 board_lock = threading.Lock()
+
+
+def resource_path(*parts):
+    bundle_root = Path(
+        getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)
+    )
+    return bundle_root.joinpath(*parts)
 
 
 def camera_view_geometry(frame_shape, view_size=CAMERA_VIEW_SIZE):
@@ -259,9 +267,9 @@ def load_all_pieces():
     }
     
     for piece, filename in pieces.items():
-        path = os.path.join("pieces", filename)  # Load from "pieces" folder
-        if os.path.exists(path):
-            image = pygame.image.load(path)
+        path = resource_path("pieces", filename)
+        if path.is_file():
+            image = pygame.image.load(str(path))
             piece_images[piece] = pygame.transform.scale(image, (75, 75))  # Resize for board
         else:
             print(f"Image not found: {path}")
@@ -360,10 +368,9 @@ def open_fullscreen_window():
         "homography": None,
         "calibration_version": 0,
     }
-    stockfish_path = (
-        Path(__file__).resolve().parent
-        / "stockfish"
-        / "stockfish-windows-x86-64-avx2.exe"
+    stockfish_path = resource_path(
+        "stockfish",
+        "stockfish-windows-x86-64-avx2.exe",
     )
     evaluation_lock = threading.Lock()
     evaluation_request_lock = threading.Lock()
