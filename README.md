@@ -12,6 +12,12 @@ ChaturVision is a deterministic, CV-first chessboard capture system that convert
 - Stockfish evaluation via UCI wrapper
 - Django API for PGN upload and analysis replay
 
+## Live move-detection setup
+
+The live pipeline assumes a fixed camera, a standard starting position, and White's back rank along the bottom edge after the board is rectified. Keep the whole board visible and wait for the pieces and camera to settle after each move. It waits for five consecutive stable frames by default, compares against the last accepted position, and accepts a move only when the changed squares exactly match a legal move, including castling and en passant.
+
+This is a computer-vision heuristic, not a trained piece-recognition model. Camera footage, lighting, piece appearance, and board-detection quality vary; verify it with your own setup before relying on its PGN as a complete record.
+
 ## Quick start
 
 1. Install Python dependencies.

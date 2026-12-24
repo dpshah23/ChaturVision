@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import chess
 import numpy as np
 
-from chaturvision.camera.frame_buffer import RollingBuffer
 from chaturvision.chesscore.move_validator import MoveValidator
 from chaturvision.chesscore.special_moves import infer_promotion
 from chaturvision.chesscore.state_manager import GameStateManager
@@ -37,11 +36,11 @@ class ChaturVisionPipeline:
         self.occlusion_filter = OcclusionFilter()
         self.validator = MoveValidator(settings.auto_promote_to_queen)
         self.state = GameStateManager()
-        self.buffer = RollingBuffer(settings.history_length)
         self.engine = StockfishEngine(settings.stockfish_path, settings.stockfish_depth)
-        self._previous_features = None
+        self._baseline_features = None
         self._previous_warped = None
         self._locked_corners = None
+        self._stable_frame_count = 0
 
     def process_frame(self, frame) -> PipelineResult:
         frame = preprocess_frame(frame)
@@ -66,30 +65,33 @@ class ChaturVisionPipeline:
 
         if self._previous_warped is not None:
             motion_ratio = self.occlusion_filter.motion_ratio(self._previous_warped, warped)
+            self._previous_warped = warped
             if motion_ratio > self.settings.max_motion_ratio:
-                self._previous_warped = warped
+                self._stable_frame_count = 0
                 return PipelineResult(confidence=0.0)
+            if motion_ratio > self.settings.stable_motion_threshold:
+                self._stable_frame_count = 0
+                return PipelineResult(confidence=detection.confidence)
+        else:
+            self._previous_warped = warped
+            self._stable_frame_count = 0
 
-        self._previous_warped = warped
+        self._stable_frame_count += 1
+        if self._stable_frame_count < self.settings.history_length:
+            return PipelineResult(confidence=detection.confidence)
+
         features = self.extractor.extract(warped)
-        self.buffer.append(features)
-
-        if self._previous_features is None:
-            self._previous_features = features
+        if self._baseline_features is None:
+            self._baseline_features = features
             return PipelineResult(confidence=detection.confidence)
 
-        if len(self.buffer) < self.settings.history_length:
-            self._previous_features = features
-            return PipelineResult(confidence=detection.confidence)
+        change_map = self.change_detector.compare_feature_sets(self._baseline_features, features)
 
-        change_map = self.change_detector.compare_feature_sets(self._previous_features, features)
-        self._previous_features = features
-
-        changed_count = len(change_map.changed_indices)
-        if changed_count < 2 or changed_count > self.settings.max_changed_squares:
-            return PipelineResult(confidence=0.0)
-
-        if change_map.confidence < self.settings.move_threshold:
+        if (
+            not change_map.changed_indices
+            or len(change_map.changed_indices) > self.settings.max_changed_squares
+            or change_map.confidence < self.settings.move_threshold
+        ):
             return PipelineResult(confidence=change_map.confidence)
 
         candidate_move = self._reconstruct_move(change_map.changed_indices)
@@ -102,6 +104,7 @@ class ChaturVisionPipeline:
             return PipelineResult(confidence=change_map.confidence)
 
         self.state.apply(validation.move)
+        self._baseline_features = features
         evaluation = self.engine.evaluate(self.state.board)
         result = {
             "type": evaluation.type,
@@ -119,22 +122,28 @@ class ChaturVisionPipeline:
         board = self.state.board
         changed_set = {self._grid_index_to_square(index) for index in changed_indices}
 
-        legal_moves = []
+        matching_moves = []
         for move in board.legal_moves:
-            if move.from_square in changed_set and move.to_square in changed_set:
-                legal_moves.append(move)
+            next_board = board.copy(stack=False)
+            next_board.push(move)
+            expected_changes = {
+                square
+                for square in chess.SQUARES
+                if board.piece_at(square) != next_board.piece_at(square)
+            }
+            if expected_changes == changed_set:
+                matching_moves.append(move)
 
-        if len(legal_moves) == 1:
-            return legal_moves[0]
-
-        for move in board.legal_moves:
-            if move.from_square in changed_set and move.to_square in changed_set:
-                return move
-
-        if len(changed_set) == 2:
-            source, destination = sorted(changed_set)
-            return chess.Move(source, destination)
-
+        if len(matching_moves) == 1:
+            return matching_moves[0]
+        if matching_moves and all(
+            move.from_square == matching_moves[0].from_square
+            and move.to_square == matching_moves[0].to_square
+            for move in matching_moves
+        ):
+            candidate = infer_promotion(matching_moves[0], board)
+            if candidate.promotion is None or self.settings.auto_promote_to_queen:
+                return candidate
         return None
 
     @staticmethod

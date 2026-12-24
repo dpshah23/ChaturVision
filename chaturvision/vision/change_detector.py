@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from chaturvision.config.constants import DEFAULT_THRESHOLD
 from chaturvision.utils.image_ops import SquareFeature
 from chaturvision.utils.geometry import clamp
 from chaturvision.vision.square_features import SquareFeatureExtractor
@@ -19,7 +20,7 @@ class ChangeMap:
 
 
 class ChangeDetector:
-    def __init__(self, threshold: float = 0.45) -> None:
+    def __init__(self, threshold: float = DEFAULT_THRESHOLD) -> None:
         self.threshold = threshold
         self.extractor = SquareFeatureExtractor()
 
