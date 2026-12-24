@@ -12,6 +12,9 @@ import threading
 import time
 
 CAMERA_VIEW_SIZE = 600
+FRAME_ANALYSIS_INTERVAL = 2
+MAX_EXTRA_CHANGED_SQUARES = 2
+MAX_DETECTED_CHANGED_SQUARES = 4 + MAX_EXTRA_CHANGED_SQUARES
 
 cap = None  
 board = chess.Board()  
@@ -118,7 +121,7 @@ def process_move(changed_indices):
     }
 
     with board_lock:
-        matching_moves = []
+        scored_moves = []
         for move in board.legal_moves:
             next_board = board.copy(stack=False)
             next_board.push(move)
@@ -127,12 +130,18 @@ def process_move(changed_indices):
                 for square in chess.SQUARES
                 if board.piece_at(square) != next_board.piece_at(square)
             }
-            if expected_changes == changed_squares:
-                matching_moves.append(move)
+            if expected_changes.issubset(changed_squares):
+                extra_changes = len(changed_squares - expected_changes)
+                if extra_changes <= MAX_EXTRA_CHANGED_SQUARES:
+                    scored_moves.append((extra_changes, move))
 
-        if not matching_moves:
+        if not scored_moves:
             return None
 
+        best_score = min(score for score, _ in scored_moves)
+        matching_moves = [
+            move for score, move in scored_moves if score == best_score
+        ]
         if len(matching_moves) == 1:
             move = matching_moves[0]
         elif all(
@@ -151,6 +160,22 @@ def process_move(changed_indices):
 
     update_pgn(move.uci())
     return move.uci()
+
+
+def format_changed_squares(changed_indices):
+    return ", ".join(
+        chess.square_name(chess.square(index % 8, 7 - index // 8))
+        for index in changed_indices
+    )
+
+
+def should_analyze_frame(sequence, last_sequence):
+    return sequence - last_sequence >= FRAME_ANALYSIS_INTERVAL
+
+
+def frames_are_stable(previous, current, threshold=5.0):
+    difference = cv2.absdiff(previous, current)
+    return sum(cv2.mean(difference)[:3]) / 3 < threshold
 
 
 def find_changed_squares(reference, current, threshold=12.0):
@@ -332,13 +357,12 @@ def open_fullscreen_window():
 
     def process_frames():
         last_sequence = 0
-        last_analysis_at = 0.0
         calibration_version = -1
         reference = None
         baseline_candidate = None
         baseline_stable_count = 0
-        candidate_indices = None
-        candidate_count = 0
+        candidate_frame = None
+        candidate_stable_count = 0
         anchor_gray = None
         board_points = None
 
@@ -350,29 +374,29 @@ def open_fullscreen_window():
                 calibration_frame = frame_state["calibration_frame"]
                 calibration_points = list(frame_state["calibration_points"])
                 current_version = frame_state["calibration_version"]
-                if frame is not None:
+                if (
+                    frame is None
+                    or homography is None
+                    or not should_analyze_frame(sequence, last_sequence)
+                ):
+                    frame = None
+                else:
                     frame = frame.copy()
-                if calibration_frame is not None:
-                    calibration_frame = calibration_frame.copy()
+                    if calibration_frame is not None:
+                        calibration_frame = calibration_frame.copy()
 
-            if frame is None or homography is None or sequence == last_sequence:
-                stop_event.wait(0.02)
-                continue
-
-            now = time.monotonic()
-            if now - last_analysis_at < 0.2:
+            if frame is None:
                 stop_event.wait(0.02)
                 continue
 
             last_sequence = sequence
-            last_analysis_at = now
             if current_version != calibration_version:
                 calibration_version = current_version
                 reference = None
                 baseline_candidate = None
                 baseline_stable_count = 0
-                candidate_indices = None
-                candidate_count = 0
+                candidate_frame = None
+                candidate_stable_count = 0
                 if calibration_frame is None:
                     anchor_gray = None
                     board_points = None
@@ -390,8 +414,8 @@ def open_fullscreen_window():
                 board_points,
             )
             if stabilization is None:
-                candidate_indices = None
-                candidate_count = 0
+                candidate_frame = None
+                candidate_stable_count = 0
                 with frame_lock:
                     frame_state["message"] = "Board tracking lost. Steady the phone and recalibrate."
                 continue
@@ -410,8 +434,7 @@ def open_fullscreen_window():
                     baseline_candidate = warped
                     baseline_stable_count = 1
                 else:
-                    baseline_difference = cv2.absdiff(baseline_candidate, warped)
-                    if sum(cv2.mean(baseline_difference)[:3]) / 3 < 5.0:
+                    if frames_are_stable(baseline_candidate, warped):
                         baseline_stable_count += 1
                     else:
                         baseline_candidate = warped
@@ -423,31 +446,44 @@ def open_fullscreen_window():
                         frame_state["message"] = "Baseline captured. Make a legal move; detected moves are added to the PGN."
                 continue
 
-            changed_indices = find_changed_squares(reference, warped)
-            if len(changed_indices) < 2 or len(changed_indices) > 4:
-                candidate_indices = None
-                candidate_count = 0
+            if candidate_frame is None:
+                candidate_frame = warped
+                candidate_stable_count = 1
                 continue
 
-            if changed_indices == candidate_indices:
-                candidate_count += 1
+            if frames_are_stable(candidate_frame, warped):
+                candidate_stable_count += 1
             else:
-                candidate_indices = changed_indices
-                candidate_count = 1
+                candidate_stable_count = 1
+            candidate_frame = warped
 
-            if candidate_count < 3:
+            if candidate_stable_count < 3:
+                continue
+
+            changed_indices = find_changed_squares(reference, candidate_frame)
+            if (
+                len(changed_indices) < 2
+                or len(changed_indices) > MAX_DETECTED_CHANGED_SQUARES
+            ):
+                candidate_frame = None
+                candidate_stable_count = 0
                 continue
 
             move = process_move(changed_indices)
             if move:
-                reference = warped
+                reference = candidate_frame
                 message = f"Recorded {move} in the PGN."
             else:
-                message = "Stable square changes did not match a legal move."
+                square_names = format_changed_squares(changed_indices)
+                message = (
+                    f"Move rejected: {len(changed_indices)} changed squares "
+                    f"({square_names}) stayed stable for {candidate_stable_count} frames; "
+                    "no legal move matched."
+                )
             with frame_lock:
                 frame_state["message"] = message
-            candidate_indices = None
-            candidate_count = 0
+            candidate_frame = None
+            candidate_stable_count = 0
 
     def calibrate_board(event):
         with frame_lock:
