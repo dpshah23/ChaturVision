@@ -1,6 +1,7 @@
 import tkinter as tk
 import chess
 import chess.pgn
+import chess.engine
 import uuid
 import cv2
 import pygame
@@ -10,6 +11,7 @@ import os
 import numpy as np
 import threading
 import time
+from pathlib import Path
 
 CAMERA_VIEW_SIZE = 600
 FRAME_ANALYSIS_INTERVAL = 2
@@ -17,12 +19,15 @@ MAX_EXTRA_CHANGED_SQUARES = 2
 MAX_DETECTED_CHANGED_SQUARES = 4 + MAX_EXTRA_CHANGED_SQUARES
 SQUARE_CHANGE_THRESHOLD = 12.0
 MIN_EXTRA_SQUARE_STRENGTH_MARGIN = SQUARE_CHANGE_THRESHOLD * 0.25
+STOCKFISH_ANALYSIS_TIME = 0.4
 
 cap = None  
 board = chess.Board()  
 piece_images = {} 
 screen = None
 filename = None
+white_player_name = "White"
+black_player_name = "Black"
 board_lock = threading.Lock()
 
 
@@ -124,6 +129,16 @@ def square_to_changed_index(square):
     return (7 - chess.square_rank(square)) * 8 + chess.square_file(square)
 
 
+def checkmate_winner_name(position, white_name, black_name):
+    if not position.is_checkmate():
+        return None
+
+    white_won = position.turn == chess.BLACK
+    player_name = white_name if white_won else black_name
+    fallback_name = "White" if white_won else "Black"
+    return player_name.strip() or fallback_name
+
+
 def process_move(changed_indices, square_scores=None):
     changed_squares = {
         changed_index_to_square(index) for index in changed_indices
@@ -189,8 +204,9 @@ def process_move(changed_indices, square_scores=None):
             return None
 
         board.push(move)
+        result = board.result()
 
-    update_pgn(move.uci())
+    update_pgn(move.uci(), result)
     return move.uci()
 
 
@@ -250,29 +266,27 @@ def load_all_pieces():
         else:
             print(f"Image not found: {path}")
 
-def update_pgn(move):
-    global board
+def update_pgn(move, result):
     global filename
-    white_player="blank"
-    black_player="blank"
-    game_id="blank"
 
     if os.path.exists(filename):
-        with open(filename, "r") as pgn_file:
+        with open(filename, "r", encoding="utf-8") as pgn_file:
             game = chess.pgn.read_game(pgn_file)
     else:
+        game = None
+
+    if game is None:
         game = chess.pgn.Game()
         game.headers["Event"] = "Chess Board Analysis"
-        game.headers["White"] = white_player
-        game.headers["Black"] = black_player
-        game.headers["GameID"] = game_id
+        game.headers["White"] = white_player_name
+        game.headers["Black"] = black_player_name
         game.headers["Date"] = str(datetime.date.today())
 
-
+    game.headers["Result"] = result
     node = game.end()
     node = node.add_variation(chess.Move.from_uci(move))
 
-    with open(filename, "w") as pgn_file:
+    with open(filename, "w", encoding="utf-8") as pgn_file:
         pgn_file.write(str(game))
 
     print(f"PGN updated with move: {move}")
@@ -280,19 +294,21 @@ def update_pgn(move):
 def save_pgn_and_open_new_window():
     global cap
     global filename
-    white_player = entry_white.get()
-    black_player = entry_black.get()
+    global white_player_name, black_player_name
+    white_player_name = entry_white.get().strip() or "White"
+    black_player_name = entry_black.get().strip() or "Black"
     game_id = str(uuid.uuid4())[:8]
 
     game = chess.pgn.Game()
     game.headers["Event"] = "Chess Board Analysis"
-    game.headers["White"] = white_player
-    game.headers["Black"] = black_player
+    game.headers["White"] = white_player_name
+    game.headers["Black"] = black_player_name
     game.headers["GameID"] = game_id
     game.headers["Date"] = str(datetime.date.today())
+    game.headers["Result"] = "*"
     
-    filename = f"game_{game_id} {white_player} Vs {black_player} on {datetime.date.today()}.pgn"
-    with open(filename, "w") as pgn_file:
+    filename = f"game_{game_id} {white_player_name} Vs {black_player_name} on {datetime.date.today()}.pgn"
+    with open(filename, "w", encoding="utf-8") as pgn_file:
         pgn_file.write(str(game))
 
     print(f"PGN file saved as {filename}")
@@ -308,11 +324,15 @@ def open_fullscreen_window():
     new_window.attributes('-fullscreen', True)
     new_window.title("Chess Board & Camera")
 
-    pygame_frame = tk.Frame(new_window, width=600, height=600, bg="black")
+    pygame_frame = tk.Frame(new_window, width=700, height=600, bg="black")
     pygame_frame.pack(side="left", fill="both", expand=True)
 
     pygame.init()
-    screen = pygame.Surface((600, 600))
+    screen = pygame.Surface((700, 600))
+    checkmate_title_font = pygame.font.Font(None, 48)
+    checkmate_winner_font = pygame.font.Font(None, 34)
+    evaluation_title_font = pygame.font.Font(None, 22)
+    evaluation_font = pygame.font.Font(None, 28)
 
     camera_panel = tk.Frame(new_window)
     camera_panel.pack(side="right", fill="both", expand=True)
@@ -340,6 +360,86 @@ def open_fullscreen_window():
         "homography": None,
         "calibration_version": 0,
     }
+    stockfish_path = (
+        Path(__file__).resolve().parent
+        / "stockfish"
+        / "stockfish-windows-x86-64-avx2.exe"
+    )
+    evaluation_lock = threading.Lock()
+    evaluation_request_lock = threading.Lock()
+    evaluation_requested = threading.Event()
+    evaluation_state = {
+        "value": 0,
+        "display": "Starting",
+        "error": None,
+    }
+    latest_fen = board.fen()
+    evaluation_requested.set()
+
+    def request_evaluation(position):
+        nonlocal latest_fen
+        with evaluation_request_lock:
+            latest_fen = position.fen()
+        with evaluation_lock:
+            evaluation_state["display"] = "Analyzing"
+        evaluation_requested.set()
+
+    def stockfish_worker():
+        try:
+            engine = chess.engine.SimpleEngine.popen_uci(
+                str(stockfish_path),
+                timeout=5.0,
+            )
+        except (OSError, chess.engine.EngineError) as exc:
+            with evaluation_lock:
+                evaluation_state["display"] = "Unavailable"
+                evaluation_state["error"] = str(exc)
+            return
+
+        try:
+            while not stop_event.is_set():
+                if not evaluation_requested.wait(0.1):
+                    continue
+                if stop_event.is_set():
+                    break
+                evaluation_requested.clear()
+                with evaluation_request_lock:
+                    position = chess.Board(latest_fen)
+
+                if position.is_checkmate():
+                    score = 1000 if position.turn == chess.BLACK else -1000
+                    mate = 0
+                elif position.is_game_over():
+                    score = 0
+                    mate = None
+                else:
+                    info = engine.analyse(
+                        position,
+                        chess.engine.Limit(time=STOCKFISH_ANALYSIS_TIME),
+                    )
+                    white_score = info["score"].pov(chess.WHITE)
+                    score = white_score.score(mate_score=1000)
+                    mate = white_score.mate()
+
+                if mate is None:
+                    display = f"{score / 100:+.1f}"
+                else:
+                    display = f"{'+' if score > 0 else '-'}M{abs(mate)}"
+                with evaluation_lock:
+                    evaluation_state["value"] = score
+                    evaluation_state["display"] = display
+                    evaluation_state["error"] = None
+        except (OSError, chess.engine.EngineError) as exc:
+            with evaluation_lock:
+                evaluation_state["display"] = "Engine error"
+                evaluation_state["error"] = str(exc)
+        finally:
+            try:
+                engine.quit()
+            except chess.engine.EngineError as exc:
+                with evaluation_lock:
+                    evaluation_state["display"] = "Engine error"
+                    evaluation_state["error"] = str(exc)
 
     def capture_frames():
         while not stop_event.is_set():
@@ -404,6 +504,12 @@ def open_fullscreen_window():
         board_points = None
 
         while not stop_event.is_set():
+            with board_lock:
+                game_over = board.is_game_over()
+            if game_over:
+                stop_event.wait(0.2)
+                continue
+
             with frame_lock:
                 frame = frame_state["frame"]
                 sequence = frame_state["sequence"]
@@ -510,7 +616,18 @@ def open_fullscreen_window():
             move = process_move(changed_indices, square_scores)
             if move:
                 reference = candidate_frame
-                message = f"Recorded {move} in the PGN."
+                with board_lock:
+                    position = board.copy(stack=False)
+                winner_name = checkmate_winner_name(
+                    position,
+                    white_player_name,
+                    black_player_name,
+                )
+                if winner_name:
+                    message = f"Checkmate! {winner_name} wins."
+                else:
+                    message = f"Recorded {move} in the PGN."
+                request_evaluation(position)
             else:
                 square_names = format_changed_squares(changed_indices)
                 message = (
@@ -590,6 +707,10 @@ def open_fullscreen_window():
             elif frame is not None:
                 frame = frame.copy()
 
+        with evaluation_lock:
+            engine_error = evaluation_state["error"]
+        if engine_error:
+            message = f"{message} | Stockfish error: {engine_error}"
         camera_status.configure(text=message)
         if frame is None or time.monotonic() - received_at > 2.0:
             camera_label.configure(image="", text=error or "DroidCam feed stalled")
@@ -628,6 +749,7 @@ def open_fullscreen_window():
         camera_label.after(33, update_camera)
 
     def draw_board():
+        screen.fill((24, 24, 24))
         colors = [pygame.Color("white"), pygame.Color("gray")]
         for row in range(8):
             for col in range(8):
@@ -645,8 +767,67 @@ def open_fullscreen_window():
                     row, col = divmod(square, 8)
                     screen.blit(piece_images[piece_symbol], (col * 75, (7 - row) * 75))
 
+        winner_name = checkmate_winner_name(
+            board_snapshot,
+            white_player_name,
+            black_player_name,
+        )
+        if winner_name:
+            overlay = pygame.Surface((600, 112), pygame.SRCALPHA)
+            overlay.fill((18, 20, 25, 225))
+            screen.blit(overlay, (0, 244))
+            title = checkmate_title_font.render(
+                "CHECKMATE",
+                True,
+                pygame.Color(255, 210, 80),
+            )
+            winner = checkmate_winner_font.render(
+                f"{winner_name} wins",
+                True,
+                pygame.Color("white"),
+            )
+            screen.blit(title, title.get_rect(center=(300, 280)))
+            screen.blit(winner, winner.get_rect(center=(300, 326)))
+
+        with evaluation_lock:
+            evaluation = dict(evaluation_state)
+        bar_x = 638
+        bar_y = 32
+        bar_width = 34
+        bar_height = 520
+        score = max(-600, min(600, evaluation["value"]))
+        white_height = round(bar_height * (0.5 + score / 1200))
+        pygame.draw.rect(
+            screen,
+            pygame.Color(80, 80, 80),
+            pygame.Rect(bar_x - 2, bar_y - 2, bar_width + 4, bar_height + 4),
+        )
+        pygame.draw.rect(
+            screen,
+            pygame.Color("white"),
+            pygame.Rect(bar_x, bar_y, bar_width, white_height),
+        )
+        pygame.draw.rect(
+            screen,
+            pygame.Color("black"),
+            pygame.Rect(
+                bar_x,
+                bar_y + white_height,
+                bar_width,
+                bar_height - white_height,
+            ),
+        )
+        title = evaluation_title_font.render("STOCKFISH", True, pygame.Color("white"))
+        score_text = evaluation_font.render(
+            evaluation["display"],
+            True,
+            pygame.Color("white"),
+        )
+        screen.blit(title, title.get_rect(center=(650, 10)))
+        screen.blit(score_text, score_text.get_rect(center=(650, 574)))
+
         board_surface = pygame.image.tostring(screen, "RGB")
-        img = Image.frombytes("RGB", (600, 600), board_surface)
+        img = Image.frombytes("RGB", (700, 600), board_surface)
         imgtk = ImageTk.PhotoImage(img)
         pygame_label.imgtk = imgtk
         pygame_label.configure(image=imgtk)
@@ -656,8 +837,10 @@ def open_fullscreen_window():
     pygame_label.pack()
 
     load_all_pieces()  # Load PNG chess pieces
+    evaluation_thread = threading.Thread(target=stockfish_worker, daemon=True)
     capture_thread = threading.Thread(target=capture_frames, daemon=True)
     processing_thread = threading.Thread(target=process_frames, daemon=True)
+    evaluation_thread.start()
     capture_thread.start()
     processing_thread.start()
     update_camera()
@@ -665,9 +848,11 @@ def open_fullscreen_window():
 
     def close_app():
         stop_event.set()
+        evaluation_requested.set()
         cap.release()
         capture_thread.join(timeout=1.0)
         processing_thread.join(timeout=1.0)
+        evaluation_thread.join(timeout=2.0)
         new_window.destroy()
 
     tk.Button(new_window, text="Exit", command=close_app, fg="white", bg="red").pack()
