@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+import chess
+import chess.pgn
+import numpy as np
+
+
+MAIN_PATH = Path(__file__).resolve().parents[1] / "Vision Board Anlaysis" / "main.py"
+SPEC = importlib.util.spec_from_file_location("legacy_chess_main", MAIN_PATH)
+assert SPEC is not None and SPEC.loader is not None
+legacy_main = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(legacy_main)
+
+
+class LegacyMoveDetectionTests(unittest.TestCase):
+    def test_camera_preview_mapping_preserves_aspect_ratio(self) -> None:
+        self.assertEqual(
+            legacy_main.map_camera_view_to_frame(300, 300, (480, 640, 3)),
+            (320.0, 240.0),
+        )
+        self.assertIsNone(
+            legacy_main.map_camera_view_to_frame(300, 50, (480, 640, 3))
+        )
+
+    def test_camera_stabilization_tracks_a_shifted_board(self) -> None:
+        rng = np.random.default_rng(42)
+        anchor = np.full((480, 640), 128, dtype=np.uint8)
+        anchor[50:430, 70:570] = rng.integers(
+            0,
+            256,
+            (380, 500),
+            dtype=np.uint8,
+        )
+        board_points = np.asarray(
+            [[70, 50], [569, 50], [569, 429], [70, 429]],
+            dtype=np.float32,
+        )
+        camera_shift = np.asarray(
+            [[1, 0, 9], [0, 1, -6], [0, 0, 1]],
+            dtype=np.float32,
+        )
+        current = legacy_main.cv2.warpPerspective(
+            anchor,
+            camera_shift,
+            (640, 480),
+        )
+
+        stabilization = legacy_main.estimate_frame_stabilization(
+            anchor,
+            current,
+            board_points,
+        )
+
+        if stabilization is None:
+            self.fail("Expected feature matches to recover the camera shift")
+        aligned_point = legacy_main.cv2.perspectiveTransform(
+            np.asarray([[[259, 244]]], dtype=np.float32),
+            stabilization,
+        )
+        np.testing.assert_allclose(aligned_point[0, 0], [250, 250], atol=1.0)
+
+    def test_square_comparison_finds_only_changed_cells(self) -> None:
+        reference = np.zeros((600, 600, 3), dtype=np.uint8)
+        current = reference.copy()
+        for row, col in ((4, 4), (6, 4)):
+            current[row * 75 : (row + 1) * 75, col * 75 : (col + 1) * 75] = 255
+
+        self.assertEqual(legacy_main.find_changed_squares(reference, current), [36, 52])
+
+    def test_legal_move_is_written_once_and_duplicate_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board()
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+
+            self.assertEqual(legacy_main.process_move([36, 52]), "e2e4")
+            self.assertIsNone(legacy_main.process_move([36, 52]))
+
+            with open(legacy_main.filename, encoding="utf-8") as pgn_file:
+                game = chess.pgn.read_game(pgn_file)
+
+            self.assertEqual(
+                list(game.mainline_moves()),
+                [chess.Move.from_uci("e2e4")],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

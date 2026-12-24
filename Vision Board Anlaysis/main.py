@@ -8,85 +8,169 @@ from PIL import Image, ImageTk
 import datetime
 import os
 import numpy as np
+import threading
+import time
+
+CAMERA_VIEW_SIZE = 600
 
 cap = None  
 board = chess.Board()  
 piece_images = {} 
-prev_frame = None
 screen = None
 filename = None
+board_lock = threading.Lock()
 
-def process_move(changes, squares):
-  
-    global board
 
-    detected_squares = []
+def camera_view_geometry(frame_shape, view_size=CAMERA_VIEW_SIZE):
+    frame_height, frame_width = frame_shape[:2]
+    scale = min(view_size / frame_width, view_size / frame_height)
+    view_width = max(1, int(round(frame_width * scale)))
+    view_height = max(1, int(round(frame_height * scale)))
+    offset_x = (view_size - view_width) // 2
+    offset_y = (view_size - view_height) // 2
+    return view_width, view_height, offset_x, offset_y
 
-    for cnt in changes:
-        x, y, w, h = cv2.boundingRect(cnt)  
-        
-        for square, (sq_x, sq_y) in squares.items():
-            if abs(sq_x - x) < 20 and abs(sq_y - y) < 20:  
-                detected_squares.append(chess.square(square[0], square[1]))
 
-    if len(detected_squares) == 2:  
-        start_square, end_square = detected_squares
+def map_camera_view_to_frame(x, y, frame_shape, view_size=CAMERA_VIEW_SIZE):
+    frame_height, frame_width = frame_shape[:2]
+    view_width, view_height, offset_x, offset_y = camera_view_geometry(
+        frame_shape,
+        view_size,
+    )
 
-        move = chess.Move.from_uci(f"{chess.square_name(start_square)}{chess.square_name(end_square)}")
+    if not (offset_x <= x < offset_x + view_width and offset_y <= y < offset_y + view_height):
+        return None
 
-        if move in board.legal_moves:
-            board.push(move)
-            update_pgn(move.uci())  
-            update_digital_board()
-            return move.uci()
-        else:
-            print("Invalid move detected.")
+    frame_x = (x - offset_x) * frame_width / view_width
+    frame_y = (y - offset_y) * frame_height / view_height
+    return frame_x, frame_y
+
+
+def fit_camera_frame(frame, view_size=CAMERA_VIEW_SIZE):
+    view_width, view_height, offset_x, offset_y = camera_view_geometry(
+        frame.shape,
+        view_size,
+    )
+
+    view = np.zeros((view_size, view_size, 3), dtype=frame.dtype)
+    resized = cv2.resize(frame, (view_width, view_height))
+    view[offset_y : offset_y + view_height, offset_x : offset_x + view_width] = resized
+    return view
+
+
+def estimate_frame_stabilization(anchor, current, board_points):
+    mask = np.zeros(anchor.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(mask, np.round(board_points).astype(np.int32), 255)
+    anchor_points = cv2.goodFeaturesToTrack(
+        anchor,
+        maxCorners=600,
+        qualityLevel=0.01,
+        minDistance=8,
+        mask=mask,
+        blockSize=7,
+    )
+    if anchor_points is None or len(anchor_points) < 8:
+        return None
+
+    current_points, status, _ = cv2.calcOpticalFlowPyrLK(
+        anchor,
+        current,
+        anchor_points,
+        None,
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=(
+            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+            30,
+            0.01,
+        ),
+    )
+    if current_points is None or status is None:
+        return None
+
+    tracked = status.reshape(-1) == 1
+    current_points = current_points[tracked].reshape(-1, 2)
+    anchor_points = anchor_points[tracked].reshape(-1, 2)
+    if len(current_points) < 8:
+        return None
+
+    stabilization, inliers = cv2.findHomography(
+        current_points,
+        anchor_points,
+        cv2.RANSAC,
+        4.0,
+    )
+    if stabilization is None or inliers is None:
+        return None
+    inlier_count = int(np.count_nonzero(inliers))
+    if inlier_count < 8 or inlier_count / len(current_points) < 0.35:
+        return None
+    if not np.isfinite(stabilization).all():
+        return None
+
+    return stabilization
+
+
+def process_move(changed_indices):
+    changed_squares = {
+        chess.square(index % 8, 7 - index // 8)
+        for index in changed_indices
+    }
+
+    with board_lock:
+        matching_moves = []
+        for move in board.legal_moves:
+            next_board = board.copy(stack=False)
+            next_board.push(move)
+            expected_changes = {
+                square
+                for square in chess.SQUARES
+                if board.piece_at(square) != next_board.piece_at(square)
+            }
+            if expected_changes == changed_squares:
+                matching_moves.append(move)
+
+        if not matching_moves:
             return None
 
+        if len(matching_moves) == 1:
+            move = matching_moves[0]
+        elif all(
+            candidate.from_square == matching_moves[0].from_square
+            and candidate.to_square == matching_moves[0].to_square
+            for candidate in matching_moves
+        ):
+            move = next(
+                (candidate for candidate in matching_moves if candidate.promotion == chess.QUEEN),
+                matching_moves[0],
+            )
+        else:
+            return None
 
-def detect_board(frame):
-    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, 50, 150, apertureSize=3)
+        board.push(move)
 
-    contours,_=cv2.findContours(edges,cv2.RETR_TREE,cv2.CHAIN_APPROX_SIMPLE)
+    update_pgn(move.uci())
+    return move.uci()
 
-    for cnt in contours:
-        approx = cv2.approxPolyDP(cnt, 0.02 * cv2.arcLength(cnt, True), True)
-        if len(approx) == 4:  
-            return approx
-        
-    return None
 
-def detect_changes(frame):
-    global prev_frame
-    if prev_frame is None:
-        prev_frame = frame.copy()
-        return None
-    
-    diff = cv2.absdiff(prev_frame, frame)
-    gray_diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray_diff, 30, 255, cv2.THRESH_BINARY)
-    
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    prev_frame = frame.copy()
-    return contours
+def find_changed_squares(reference, current, threshold=12.0):
+    reference = cv2.GaussianBlur(reference, (5, 5), 0)
+    current = cv2.GaussianBlur(current, (5, 5), 0)
+    square_size = reference.shape[0] // 8
+    margin = max(6, square_size // 10)
+    changed = []
 
-def get_square_coordinates(board_transform, size=600):
-    square_size = size // 8
-    squares = {}
     for row in range(8):
         for col in range(8):
-            x, y = col * square_size, row * square_size
-            coord = np.array([[x, y]], dtype='float32')
-            transformed_coord = cv2.perspectiveTransform(coord[None, :, :], board_transform)[0][0]
-            squares[(col, 7 - row)] = transformed_coord
-    return squares
+            x1 = col * square_size + margin
+            y1 = row * square_size + margin
+            x2 = (col + 1) * square_size - margin
+            y2 = (row + 1) * square_size - margin
+            difference = cv2.absdiff(reference[y1:y2, x1:x2], current[y1:y2, x1:x2])
+            if sum(cv2.mean(difference)[:3]) / 3 >= threshold:
+                changed.append(row * 8 + col)
 
-def get_board_transform(corners, size=600):
-    pts1 = np.float32(corners)
-    pts2 = np.float32([[0, 0], [size, 0], [size, size], [0, size]])
-    return cv2.getPerspectiveTransform(pts1, pts2)
+    return changed
 
 def load_all_pieces():
     pieces = {
@@ -155,24 +239,8 @@ def save_pgn_and_open_new_window():
     open_fullscreen_window()
 
 
-def update_digital_board():
-    screen.fill((0, 0, 0))
-    colors = [pygame.Color("white"), pygame.Color("gray")]
-    for row in range(8):
-        for col in range(8):
-            color = colors[(row + col) % 2]
-            pygame.draw.rect(screen, color, pygame.Rect(col * 75, row * 75, 75, 75))
-    for square in chess.SQUARES:
-        piece = board.piece_at(square)
-        if piece:
-            piece_symbol = piece.symbol()
-            if piece_symbol in piece_images:
-                row, col = divmod(square, 8)
-                screen.blit(piece_images[piece_symbol], (col * 75, (7 - row) * 75))
-    pygame.display.flip()
-
 def open_fullscreen_window():
-    global cap,screen
+    global cap, screen
 
     new_window = tk.Tk()
     new_window.attributes('-fullscreen', True)
@@ -184,37 +252,306 @@ def open_fullscreen_window():
     pygame.init()
     screen = pygame.Surface((600, 600))
 
-    camera_label = tk.Label(new_window)
-    camera_label.pack(side="right", fill="both", expand=True)
+    camera_panel = tk.Frame(new_window)
+    camera_panel.pack(side="right", fill="both", expand=True)
+    camera_status = tk.Label(
+        camera_panel,
+        text="Click corners TL, TR, BR, BL. Preview freezes on the first click; angled views and small camera shifts are corrected.",
+        anchor="w",
+    )
+    camera_status.pack(side="top", fill="x")
+    camera_label = tk.Label(camera_panel, anchor="nw")
+    camera_label.pack(side="top", fill="both", expand=True)
 
-    url = "http://192.168.1.3:8080/video"  # Change this URL if needed
-    cap = cv2.VideoCapture(url)
+    url = "https://192.168.1.4:4343/video"
+    cap = cv2.VideoCapture()
+    stop_event = threading.Event()
+    frame_lock = threading.Lock()
+    frame_state = {
+        "frame": None,
+        "sequence": 0,
+        "received_at": 0.0,
+        "error": "Connecting to DroidCam...",
+        "message": "Click corners TL, TR, BR, BL. Preview freezes on the first click; angled views and small camera shifts are corrected.",
+        "calibration_points": [],
+        "calibration_frame": None,
+        "homography": None,
+        "calibration_version": 0,
+    }
+
+    def capture_frames():
+        while not stop_event.is_set():
+            if not cap.isOpened():
+                open_error = None
+                try:
+                    opened = cap.open(url, cv2.CAP_FFMPEG)
+                    if opened:
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except cv2.error as exc:
+                    opened = False
+                    detail = str(exc).splitlines()
+                    open_error = (
+                        f"OpenCV could not open DroidCam: {detail[0]}"
+                        if detail
+                        else "OpenCV could not open DroidCam"
+                    )
+
+                if not opened:
+                    with frame_lock:
+                        frame_state["error"] = open_error or "DroidCam feed unavailable"
+                    if stop_event.wait(0.5):
+                        break
+                    continue
+
+            try:
+                ret, frame = cap.read()
+            except cv2.error as exc:
+                ret, frame = False, None
+                detail = str(exc).splitlines()
+                with frame_lock:
+                    frame_state["error"] = (
+                        f"OpenCV could not read DroidCam: {detail[0]}"
+                        if detail
+                        else "OpenCV could not read DroidCam"
+                    )
+
+            if not ret:
+                with frame_lock:
+                    if frame_state["error"] is None:
+                        frame_state["error"] = "DroidCam feed unavailable"
+                cap.release()
+                if stop_event.wait(0.5):
+                    break
+                continue
+
+            with frame_lock:
+                frame_state["frame"] = frame
+                frame_state["sequence"] += 1
+                frame_state["received_at"] = time.monotonic()
+                frame_state["error"] = None
+
+    def process_frames():
+        last_sequence = 0
+        last_analysis_at = 0.0
+        calibration_version = -1
+        reference = None
+        baseline_candidate = None
+        baseline_stable_count = 0
+        candidate_indices = None
+        candidate_count = 0
+        anchor_gray = None
+        board_points = None
+
+        while not stop_event.is_set():
+            with frame_lock:
+                frame = frame_state["frame"]
+                sequence = frame_state["sequence"]
+                homography = frame_state["homography"]
+                calibration_frame = frame_state["calibration_frame"]
+                calibration_points = list(frame_state["calibration_points"])
+                current_version = frame_state["calibration_version"]
+                if frame is not None:
+                    frame = frame.copy()
+                if calibration_frame is not None:
+                    calibration_frame = calibration_frame.copy()
+
+            if frame is None or homography is None or sequence == last_sequence:
+                stop_event.wait(0.02)
+                continue
+
+            now = time.monotonic()
+            if now - last_analysis_at < 0.2:
+                stop_event.wait(0.02)
+                continue
+
+            last_sequence = sequence
+            last_analysis_at = now
+            if current_version != calibration_version:
+                calibration_version = current_version
+                reference = None
+                baseline_candidate = None
+                baseline_stable_count = 0
+                candidate_indices = None
+                candidate_count = 0
+                if calibration_frame is None:
+                    anchor_gray = None
+                    board_points = None
+                else:
+                    anchor_gray = cv2.cvtColor(calibration_frame, cv2.COLOR_BGR2GRAY)
+                    board_points = np.asarray(calibration_points, dtype=np.float32)
+
+            if anchor_gray is None or board_points is None:
+                continue
+
+            current_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            stabilization = estimate_frame_stabilization(
+                anchor_gray,
+                current_gray,
+                board_points,
+            )
+            if stabilization is None:
+                candidate_indices = None
+                candidate_count = 0
+                with frame_lock:
+                    frame_state["message"] = "Board tracking lost. Steady the phone and recalibrate."
+                continue
+
+            with frame_lock:
+                if frame_state["message"].startswith("Board tracking lost."):
+                    frame_state["message"] = "Board tracking restored."
+
+            warped = cv2.warpPerspective(
+                frame,
+                homography @ stabilization,
+                (CAMERA_VIEW_SIZE, CAMERA_VIEW_SIZE),
+            )
+            if reference is None:
+                if baseline_candidate is None:
+                    baseline_candidate = warped
+                    baseline_stable_count = 1
+                else:
+                    baseline_difference = cv2.absdiff(baseline_candidate, warped)
+                    if sum(cv2.mean(baseline_difference)[:3]) / 3 < 5.0:
+                        baseline_stable_count += 1
+                    else:
+                        baseline_candidate = warped
+                        baseline_stable_count = 1
+
+                if baseline_stable_count >= 3:
+                    reference = warped
+                    with frame_lock:
+                        frame_state["message"] = "Baseline captured. Make a legal move; detected moves are added to the PGN."
+                continue
+
+            changed_indices = find_changed_squares(reference, warped)
+            if len(changed_indices) < 2 or len(changed_indices) > 4:
+                candidate_indices = None
+                candidate_count = 0
+                continue
+
+            if changed_indices == candidate_indices:
+                candidate_count += 1
+            else:
+                candidate_indices = changed_indices
+                candidate_count = 1
+
+            if candidate_count < 3:
+                continue
+
+            move = process_move(changed_indices)
+            if move:
+                reference = warped
+                message = f"Recorded {move} in the PGN."
+            else:
+                message = "Stable square changes did not match a legal move."
+            with frame_lock:
+                frame_state["message"] = message
+            candidate_indices = None
+            candidate_count = 0
+
+    def calibrate_board(event):
+        with frame_lock:
+            frame = frame_state["frame"]
+            if frame is None or frame_state["homography"] is not None:
+                return
+
+            if frame_state["calibration_frame"] is None:
+                frame_state["calibration_frame"] = frame.copy()
+            frame = frame_state["calibration_frame"]
+            display_x = event.x
+            display_y = event.y
+            frame_point = map_camera_view_to_frame(display_x, display_y, frame.shape)
+            if frame_point is None:
+                frame_state["message"] = "Click inside the camera image, not the black bars."
+                return
+            frame_state["calibration_points"].append(
+                frame_point
+            )
+            point_count = len(frame_state["calibration_points"])
+
+            if point_count == 4:
+                source = np.asarray(frame_state["calibration_points"], dtype=np.float32)
+                if not cv2.isContourConvex(source.reshape((-1, 1, 2))) or cv2.contourArea(source) < 10000:
+                    frame_state["calibration_points"].clear()
+                    frame_state["message"] = "Corners must go clockwise around the full playable board. Click all four again."
+                    return
+
+                last = 599.0
+                destination = np.asarray(
+                    [[0, 0], [last, 0], [last, last], [0, last]],
+                    dtype=np.float32,
+                )
+                frame_state["homography"] = cv2.getPerspectiveTransform(source, destination)
+                frame_state["calibration_version"] += 1
+                frame_state["message"] = "Board calibrated. Keep the pieces still while the baseline is captured."
+            else:
+                frame_state["message"] = f"Corner {point_count}/4 set. Continue clockwise."
+
+    def reset_calibration(event=None):
+        with frame_lock:
+            frame_state["calibration_points"].clear()
+            frame_state["calibration_frame"] = None
+            frame_state["homography"] = None
+            frame_state["calibration_version"] += 1
+            frame_state["message"] = "Calibration reset. Click the playable corners clockwise from top-left."
+
+    camera_label.bind("<Button-1>", calibrate_board)
+    camera_label.bind("<Button-3>", reset_calibration)
 
     def update_camera():
-        ret, frame = cap.read()
-        if ret:
-            board_contour = detect_board(frame)
+        with frame_lock:
+            frame = frame_state["frame"]
+            received_at = frame_state["received_at"]
+            error = frame_state["error"]
+            message = frame_state["message"]
+            homography = frame_state["homography"]
+            calibration_frame = frame_state["calibration_frame"]
+            points = (
+                list(frame_state["calibration_points"])
+                if homography is None
+                else []
+            )
+            if calibration_frame is not None and homography is None:
+                frame = calibration_frame.copy()
+            elif frame is not None:
+                frame = frame.copy()
 
-            if board_contour is not None:
-                board_transform = get_board_transform(board_contour)
-                squares = get_square_coordinates(board_transform)
-                print("Board Squares Coordinates:", squares)
-
-                changes = detect_changes(frame)
-                if changes:
-                    print("Detected Movement at:", changes)
-                    move = process_move(changes, squares)
-                    if move:
-                        update_pgn(move)
-                        update_digital_board()
-    
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            img = Image.fromarray(frame)
-            img = img.resize((600, 600), Image.LANCZOS)
+        camera_status.configure(text=message)
+        if frame is None or time.monotonic() - received_at > 2.0:
+            camera_label.configure(image="", text=error or "DroidCam feed stalled")
+        else:
+            view = fit_camera_frame(frame)
+            frame_height, frame_width = frame.shape[:2]
+            view_width, view_height, offset_x, offset_y = camera_view_geometry(
+                frame.shape
+            )
+            display_points = []
+            for index, (x, y) in enumerate(points):
+                point = (
+                    offset_x + int(x * view_width / frame_width),
+                    offset_y + int(y * view_height / frame_height),
+                )
+                display_points.append(point)
+                cv2.circle(view, point, 7, (0, 0, 255), -1)
+                cv2.putText(
+                    view,
+                    ("TL", "TR", "BR", "BL")[index],
+                    (point[0] + 8, point[1] - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 0, 255),
+                    2,
+                )
+                if index:
+                    cv2.line(view, display_points[index - 1], point, (0, 0, 255), 2)
+            if len(points) == 4:
+                cv2.line(view, display_points[-1], display_points[0], (0, 0, 255), 2)
+            view = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
+            img = Image.fromarray(view)
             imgtk = ImageTk.PhotoImage(image=img)
             camera_label.imgtk = imgtk
-            camera_label.configure(image=imgtk)
-        camera_label.after(10, update_camera)
+            camera_label.configure(image=imgtk, text="")
+        camera_label.after(33, update_camera)
 
     def draw_board():
         colors = [pygame.Color("white"), pygame.Color("gray")]
@@ -223,9 +560,11 @@ def open_fullscreen_window():
                 color = colors[(row + col) % 2]
                 pygame.draw.rect(screen, color, pygame.Rect(col * 75, row * 75, 75, 75))
 
-        # Draw pieces on the board
+        with board_lock:
+            board_snapshot = board.copy(stack=False)
+
         for square in chess.SQUARES:
-            piece = board.piece_at(square)
+            piece = board_snapshot.piece_at(square)
             if piece:
                 piece_symbol = piece.symbol()
                 if piece_symbol in piece_images:
@@ -243,33 +582,48 @@ def open_fullscreen_window():
     pygame_label.pack()
 
     load_all_pieces()  # Load PNG chess pieces
+    capture_thread = threading.Thread(target=capture_frames, daemon=True)
+    processing_thread = threading.Thread(target=process_frames, daemon=True)
+    capture_thread.start()
+    processing_thread.start()
     update_camera()
     draw_board()
 
     def close_app():
+        stop_event.set()
         cap.release()
+        capture_thread.join(timeout=1.0)
+        processing_thread.join(timeout=1.0)
         new_window.destroy()
 
     tk.Button(new_window, text="Exit", command=close_app, fg="white", bg="red").pack()
+    new_window.protocol("WM_DELETE_WINDOW", close_app)
 
     new_window.mainloop()
 
 
-root = tk.Tk()
-root.title("Chess Board Analysis")
-root.geometry("500x500")
-root.configure(bg='white')
+def main():
+    global root, entry_white, entry_black
 
-tk.Label(root, text="Welcome to Chess Board Analysis", bg='white', fg='black').pack()
+    root = tk.Tk()
+    root.title("Chess Board Analysis")
+    root.geometry("500x500")
+    root.configure(bg="white")
 
-tk.Label(root, text="Enter White Player Name:", bg='white', fg='black').pack()
-entry_white = tk.Entry(root)
-entry_white.pack()
+    tk.Label(root, text="Welcome to Chess Board Analysis", bg="white", fg="black").pack()
 
-tk.Label(root, text="Enter Black Player Name:", bg='white', fg='black').pack()
-entry_black = tk.Entry(root)
-entry_black.pack()
+    tk.Label(root, text="Enter White Player Name:", bg="white", fg="black").pack()
+    entry_white = tk.Entry(root)
+    entry_white.pack()
 
-tk.Button(root, text="Submit", bg='white', fg='black', command=save_pgn_and_open_new_window).pack()
+    tk.Label(root, text="Enter Black Player Name:", bg="white", fg="black").pack()
+    entry_black = tk.Entry(root)
+    entry_black.pack()
 
-root.mainloop()
+    tk.Button(root, text="Submit", bg="white", fg="black", command=save_pgn_and_open_new_window).pack()
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

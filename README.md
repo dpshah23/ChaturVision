@@ -24,6 +24,18 @@ This is a computer-vision heuristic, not a trained piece-recognition model. Came
 2. Ensure a Stockfish binary is available at `Vision Board Anlaysis/stockfish/stockfish-windows-x86-64-avx2.exe` or set a custom path in code.
 3. Run the live pipeline or start the Django backend.
 
+### Legacy name-entry and camera app
+
+From the repository root in PowerShell, run:
+
+```powershell
+Push-Location 'Vision Board Anlaysis'
+..\.venv\Scripts\python.exe main.py
+Pop-Location
+```
+
+Enter both player names, reset the physical board to the standard starting position, then click the four playable-board corners in camera view order: top-left, top-right, bottom-right, bottom-left. The preview preserves the camera's aspect ratio, and the corner clicks rectify an angled view. Small camera shifts are compensated automatically; secure the phone on a stand for larger movements. The app records a move only after the stable changed squares match a legal move.
+
 ## Project layout
 
 - `chaturvision/` - reusable CV, chess, and analysis modules
