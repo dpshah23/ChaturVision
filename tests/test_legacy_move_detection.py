@@ -19,6 +19,11 @@ SPEC.loader.exec_module(legacy_main)
 
 
 class LegacyMoveDetectionTests(unittest.TestCase):
+    def test_resource_path_resolves_piece_assets_from_app_directory(self) -> None:
+        self.assertTrue(
+            legacy_main.resource_path("pieces", "white-king.png").is_file()
+        )
+
     def test_move_analysis_waits_for_two_new_frames(self) -> None:
         self.assertFalse(legacy_main.should_analyze_frame(101, 100))
         self.assertTrue(legacy_main.should_analyze_frame(102, 100))
@@ -92,6 +97,33 @@ class LegacyMoveDetectionTests(unittest.TestCase):
             legacy_main.format_changed_squares([36, 52]),
             "e4, e2",
         )
+
+    def test_checkmate_winner_uses_the_named_player(self) -> None:
+        position = chess.Board()
+        for move in ("e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "h7h6", "h5f7"):
+            position.push_uci(move)
+
+        self.assertTrue(position.is_checkmate())
+        self.assertEqual(
+            legacy_main.checkmate_winner_name(position, "Deep", "Raghav"),
+            "Deep",
+        )
+
+    def test_checkmate_result_is_written_to_pgn(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board()
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            moves = ("e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "h7h6", "h5f7")
+
+            for uci in moves:
+                legacy_main.board.push_uci(uci)
+                legacy_main.update_pgn(uci, legacy_main.board.result())
+
+            with open(legacy_main.filename, encoding="utf-8") as pgn_file:
+                game = chess.pgn.read_game(pgn_file)
+
+            self.assertEqual(game.headers["Result"], "1-0")
+            self.assertTrue(game.end().board().is_checkmate())
 
     def test_legal_move_is_written_once_and_duplicate_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

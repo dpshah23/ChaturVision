@@ -3,3 +3,4 @@ numpy>=1.26
 opencv-python>=4.10
 python-chess>=1.999
 pygame
+pillow>=10
