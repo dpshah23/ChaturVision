@@ -15,6 +15,8 @@ CAMERA_VIEW_SIZE = 600
 FRAME_ANALYSIS_INTERVAL = 2
 MAX_EXTRA_CHANGED_SQUARES = 2
 MAX_DETECTED_CHANGED_SQUARES = 4 + MAX_EXTRA_CHANGED_SQUARES
+SQUARE_CHANGE_THRESHOLD = 12.0
+MIN_EXTRA_SQUARE_STRENGTH_MARGIN = SQUARE_CHANGE_THRESHOLD * 0.25
 
 cap = None  
 board = chess.Board()  
@@ -114,10 +116,17 @@ def estimate_frame_stabilization(anchor, current, board_points):
     return stabilization
 
 
-def process_move(changed_indices):
+def changed_index_to_square(index):
+    return chess.square(index % 8, 7 - index // 8)
+
+
+def square_to_changed_index(square):
+    return (7 - chess.square_rank(square)) * 8 + chess.square_file(square)
+
+
+def process_move(changed_indices, square_scores=None):
     changed_squares = {
-        chess.square(index % 8, 7 - index // 8)
-        for index in changed_indices
+        changed_index_to_square(index) for index in changed_indices
     }
 
     with board_lock:
@@ -132,13 +141,36 @@ def process_move(changed_indices):
             }
             if expected_changes.issubset(changed_squares):
                 extra_changes = len(changed_squares - expected_changes)
-                if extra_changes <= MAX_EXTRA_CHANGED_SQUARES:
-                    scored_moves.append((extra_changes, move))
+                if extra_changes > MAX_EXTRA_CHANGED_SQUARES:
+                    continue
+
+                if square_scores is None:
+                    confidence = -extra_changes
+                elif extra_changes:
+                    expected_strength = min(
+                        square_scores.get(square_to_changed_index(square), 0.0)
+                        for square in expected_changes
+                    )
+                    extra_strength = max(
+                        square_scores.get(index, 0.0)
+                        for index in changed_indices
+                        if changed_index_to_square(index) not in expected_changes
+                    )
+                    if (
+                        expected_strength - extra_strength
+                        < MIN_EXTRA_SQUARE_STRENGTH_MARGIN
+                    ):
+                        continue
+                    confidence = expected_strength - extra_strength
+                else:
+                    confidence = float("inf")
+
+                scored_moves.append((confidence, move))
 
         if not scored_moves:
             return None
 
-        best_score = min(score for score, _ in scored_moves)
+        best_score = max(score for score, _ in scored_moves)
         matching_moves = [
             move for score, move in scored_moves if score == best_score
         ]
@@ -164,7 +196,7 @@ def process_move(changed_indices):
 
 def format_changed_squares(changed_indices):
     return ", ".join(
-        chess.square_name(chess.square(index % 8, 7 - index // 8))
+        chess.square_name(changed_index_to_square(index))
         for index in changed_indices
     )
 
@@ -178,12 +210,12 @@ def frames_are_stable(previous, current, threshold=5.0):
     return sum(cv2.mean(difference)[:3]) / 3 < threshold
 
 
-def find_changed_squares(reference, current, threshold=12.0):
+def get_square_change_scores(reference, current):
     reference = cv2.GaussianBlur(reference, (5, 5), 0)
     current = cv2.GaussianBlur(current, (5, 5), 0)
     square_size = reference.shape[0] // 8
     margin = max(6, square_size // 10)
-    changed = []
+    scores = {}
 
     for row in range(8):
         for col in range(8):
@@ -192,10 +224,15 @@ def find_changed_squares(reference, current, threshold=12.0):
             x2 = (col + 1) * square_size - margin
             y2 = (row + 1) * square_size - margin
             difference = cv2.absdiff(reference[y1:y2, x1:x2], current[y1:y2, x1:x2])
-            if sum(cv2.mean(difference)[:3]) / 3 >= threshold:
-                changed.append(row * 8 + col)
+            scores[row * 8 + col] = sum(cv2.mean(difference)[:3]) / 3
 
-    return changed
+    return scores
+
+
+def find_changed_squares(reference, current, threshold=SQUARE_CHANGE_THRESHOLD):
+    scores = get_square_change_scores(reference, current)
+    return [index for index, score in scores.items() if score >= threshold]
+
 
 def load_all_pieces():
     pieces = {
@@ -469,7 +506,8 @@ def open_fullscreen_window():
                 candidate_stable_count = 0
                 continue
 
-            move = process_move(changed_indices)
+            square_scores = get_square_change_scores(reference, candidate_frame)
+            move = process_move(changed_indices, square_scores)
             if move:
                 reference = candidate_frame
                 message = f"Recorded {move} in the PGN."

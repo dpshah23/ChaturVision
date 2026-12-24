@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import chess
 import chess.pgn
@@ -119,6 +120,89 @@ class LegacyMoveDetectionTests(unittest.TestCase):
                 legacy_main.process_move([57, 42, 49, 34]),
                 "b1c3",
             )
+
+    def test_stronger_changed_squares_resolve_extra_square_tie(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board("4k3/8/8/8/8/5Q2/8/4K3 w - - 0 1")
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            changed_squares = ("f3", "g4", "f2")
+            changed_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in changed_squares
+            ]
+            square_scores = {
+                legacy_main.square_to_changed_index(chess.parse_square("f3")): 35.0,
+                legacy_main.square_to_changed_index(chess.parse_square("g4")): 33.0,
+                legacy_main.square_to_changed_index(chess.parse_square("f2")): 14.0,
+            }
+
+            with patch.object(legacy_main, "update_pgn"):
+                self.assertEqual(
+                    legacy_main.process_move(changed_indices, square_scores),
+                    "f3g4",
+                )
+
+    def test_ambiguous_square_strengths_do_not_record_a_move(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board("4k3/8/8/8/8/5Q2/8/4K3 w - - 0 1")
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            changed_squares = ("f3", "g4", "f2")
+            changed_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in changed_squares
+            ]
+            square_scores = {
+                legacy_main.square_to_changed_index(chess.parse_square(square)): 25.0
+                for square in changed_squares
+            }
+
+            self.assertIsNone(
+                legacy_main.process_move(changed_indices, square_scores)
+            )
+            self.assertEqual(
+                legacy_main.board.piece_at(chess.parse_square("f3")),
+                chess.Piece(chess.QUEEN, chess.WHITE),
+            )
+
+    def test_near_tied_square_strengths_do_not_record_a_move(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board("4k3/8/8/8/8/5Q2/8/4K3 w - - 0 1")
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            changed_squares = ("f3", "g4", "f2")
+            changed_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in changed_squares
+            ]
+            square_scores = {
+                legacy_main.square_to_changed_index(chess.parse_square("f3")): 25.0,
+                legacy_main.square_to_changed_index(chess.parse_square("g4")): 24.0,
+                legacy_main.square_to_changed_index(chess.parse_square("f2")): 23.0,
+            }
+
+            self.assertIsNone(
+                legacy_main.process_move(changed_indices, square_scores)
+            )
+
+    def test_edge_destination_wins_when_its_change_is_stronger(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board("4k3/8/8/8/8/5Q2/8/4K3 w - - 0 1")
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            changed_squares = ("f3", "g4", "h5")
+            changed_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in changed_squares
+            ]
+            square_scores = {
+                legacy_main.square_to_changed_index(chess.parse_square("f3")): 35.0,
+                legacy_main.square_to_changed_index(chess.parse_square("g4")): 14.0,
+                legacy_main.square_to_changed_index(chess.parse_square("h5")): 33.0,
+            }
+
+            with patch.object(legacy_main, "update_pgn"):
+                self.assertEqual(
+                    legacy_main.process_move(changed_indices, square_scores),
+                    "f3h5",
+                )
 
 
 if __name__ == "__main__":
