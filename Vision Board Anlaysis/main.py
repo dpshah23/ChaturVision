@@ -20,6 +20,8 @@ MAX_EXTRA_CHANGED_SQUARES = 2
 MAX_DETECTED_CHANGED_SQUARES = 4 + MAX_EXTRA_CHANGED_SQUARES
 SQUARE_CHANGE_THRESHOLD = 12.0
 MIN_EXTRA_SQUARE_STRENGTH_MARGIN = SQUARE_CHANGE_THRESHOLD * 0.25
+MIN_STABLE_FRAME_SAMPLES = 4
+REQUIRED_STABLE_FRAME_SAMPLES = 10
 STOCKFISH_ANALYSIS_TIME = 0.4
 
 cap = None  
@@ -27,6 +29,7 @@ board = chess.Board()
 piece_images = {} 
 screen = None
 filename = None
+last_move_changed_squares = set()
 white_player_name = "White"
 black_player_name = "Black"
 board_lock = threading.Lock()
@@ -147,10 +150,13 @@ def checkmate_winner_name(position, white_name, black_name):
     return player_name.strip() or fallback_name
 
 
-def process_move(changed_indices, square_scores=None):
+def process_move(changed_indices, square_scores=None, stale_changed_squares=None):
+    global last_move_changed_squares
+
     changed_squares = {
         changed_index_to_square(index) for index in changed_indices
     }
+    stale_changed_squares = stale_changed_squares or set()
 
     with board_lock:
         scored_moves = []
@@ -163,7 +169,9 @@ def process_move(changed_indices, square_scores=None):
                 if board.piece_at(square) != next_board.piece_at(square)
             }
             if expected_changes.issubset(changed_squares):
-                extra_changes = len(changed_squares - expected_changes)
+                extra_squares = changed_squares - expected_changes
+                unexplained_extra_squares = extra_squares - stale_changed_squares
+                extra_changes = len(unexplained_extra_squares)
                 if extra_changes > MAX_EXTRA_CHANGED_SQUARES:
                     continue
 
@@ -177,7 +185,7 @@ def process_move(changed_indices, square_scores=None):
                     extra_strength = max(
                         square_scores.get(index, 0.0)
                         for index in changed_indices
-                        if changed_index_to_square(index) not in expected_changes
+                        if changed_index_to_square(index) in unexplained_extra_squares
                     )
                     if (
                         expected_strength - extra_strength
@@ -211,7 +219,13 @@ def process_move(changed_indices, square_scores=None):
         else:
             return None
 
+        previous_position = board.copy(stack=False)
         board.push(move)
+        last_move_changed_squares = {
+            square
+            for square in chess.SQUARES
+            if board.piece_at(square) != previous_position.piece_at(square)
+        }
         result = board.result()
 
     update_pgn(move.uci(), result)
@@ -225,6 +239,14 @@ def format_changed_squares(changed_indices):
     )
 
 
+def format_changed_square_scores(changed_indices, square_scores):
+    return ", ".join(
+        f"{chess.square_name(changed_index_to_square(index))}="
+        f"{square_scores.get(index, 0.0):.1f}"
+        for index in changed_indices
+    )
+
+
 def should_analyze_frame(sequence, last_sequence):
     return sequence - last_sequence >= FRAME_ANALYSIS_INTERVAL
 
@@ -234,11 +256,24 @@ def frames_are_stable(previous, current, threshold=5.0):
     return sum(cv2.mean(difference)[:3]) / 3 < threshold
 
 
+def update_stable_sample_count(previous, current, stable_count):
+    if previous is None or not frames_are_stable(previous, current):
+        return 1
+    return stable_count + 1
+
+
+def should_attempt_move_detection(stable_count, changed_square_count):
+    return stable_count >= MIN_STABLE_FRAME_SAMPLES and (
+        changed_square_count == 2
+        or stable_count >= REQUIRED_STABLE_FRAME_SAMPLES
+    )
+
+
 def get_square_change_scores(reference, current):
     reference = cv2.GaussianBlur(reference, (5, 5), 0)
     current = cv2.GaussianBlur(current, (5, 5), 0)
     square_size = reference.shape[0] // 8
-    margin = max(6, square_size // 10)
+    margin = max(12, square_size // 6)
     scores = {}
 
     for row in range(8):
@@ -579,19 +614,17 @@ def open_fullscreen_window():
                 homography @ stabilization,
                 (CAMERA_VIEW_SIZE, CAMERA_VIEW_SIZE),
             )
-            if reference is None:
-                if baseline_candidate is None:
-                    baseline_candidate = warped
-                    baseline_stable_count = 1
-                else:
-                    if frames_are_stable(baseline_candidate, warped):
-                        baseline_stable_count += 1
-                    else:
-                        baseline_candidate = warped
-                        baseline_stable_count = 1
 
-                if baseline_stable_count >= 3:
-                    reference = warped
+            if reference is None:
+                baseline_stable_count = update_stable_sample_count(
+                    baseline_candidate,
+                    warped,
+                    baseline_stable_count,
+                )
+                baseline_candidate = warped
+
+                if baseline_stable_count >= MIN_STABLE_FRAME_SAMPLES:
+                    reference = warped.copy()
                     with frame_lock:
                         frame_state["message"] = "Baseline captured. Make a legal move; detected moves are added to the PGN."
                 continue
@@ -601,28 +634,50 @@ def open_fullscreen_window():
                 candidate_stable_count = 1
                 continue
 
-            if frames_are_stable(candidate_frame, warped):
-                candidate_stable_count += 1
-            else:
-                candidate_stable_count = 1
+            candidate_stable_count = update_stable_sample_count(
+                candidate_frame,
+                warped,
+                candidate_stable_count,
+            )
             candidate_frame = warped
 
-            if candidate_stable_count < 3:
+            if candidate_stable_count < MIN_STABLE_FRAME_SAMPLES:
                 continue
 
             changed_indices = find_changed_squares(reference, candidate_frame)
+            if not should_attempt_move_detection(
+                candidate_stable_count,
+                len(changed_indices),
+            ):
+                continue
+
             if (
                 len(changed_indices) < 2
                 or len(changed_indices) > MAX_DETECTED_CHANGED_SQUARES
             ):
+                if candidate_stable_count < REQUIRED_STABLE_FRAME_SAMPLES:
+                    continue
                 candidate_frame = None
                 candidate_stable_count = 0
                 continue
 
-            square_scores = get_square_change_scores(reference, candidate_frame)
-            move = process_move(changed_indices, square_scores)
+            move = None
+            if (
+                len(changed_indices) == 2
+                or candidate_stable_count >= REQUIRED_STABLE_FRAME_SAMPLES
+            ):
+                square_scores = get_square_change_scores(reference, candidate_frame)
+                move = process_move(
+                    changed_indices,
+                    square_scores,
+                    last_move_changed_squares,
+                )
+
+            if move is None and candidate_stable_count < REQUIRED_STABLE_FRAME_SAMPLES:
+                continue
+
             if move:
-                reference = candidate_frame
+                reference = candidate_frame.copy()
                 with board_lock:
                     position = board.copy(stack=False)
                 winner_name = checkmate_winner_name(
@@ -637,10 +692,18 @@ def open_fullscreen_window():
                 request_evaluation(position)
             else:
                 square_names = format_changed_squares(changed_indices)
+                square_scores = get_square_change_scores(
+                    reference,
+                    candidate_frame,
+                )
+                score_details = format_changed_square_scores(
+                    changed_indices,
+                    square_scores,
+                )
                 message = (
                     f"Move rejected: {len(changed_indices)} changed squares "
                     f"({square_names}) stayed stable for {candidate_stable_count} frames; "
-                    "no legal move matched."
+                    f"no legal move matched (scores: {score_details})."
                 )
             with frame_lock:
                 frame_state["message"] = message
