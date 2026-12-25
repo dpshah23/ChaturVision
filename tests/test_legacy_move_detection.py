@@ -68,23 +68,29 @@ class LegacyMoveDetectionTests(unittest.TestCase):
             legacy_main.REQUIRED_STABLE_FRAME_SAMPLES,
         )
 
-    def test_clean_move_detection_starts_before_noisy_move_detection(self) -> None:
+    def test_move_detection_starts_early_for_noisy_stable_patterns(self) -> None:
         self.assertTrue(
             legacy_main.should_attempt_move_detection(
                 legacy_main.MIN_STABLE_FRAME_SAMPLES,
                 2,
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             legacy_main.should_attempt_move_detection(
                 legacy_main.MIN_STABLE_FRAME_SAMPLES,
-                4,
+                7,
             )
         )
         self.assertTrue(
             legacy_main.should_attempt_move_detection(
                 legacy_main.REQUIRED_STABLE_FRAME_SAMPLES,
-                4,
+                1,
+            )
+        )
+        self.assertFalse(
+            legacy_main.should_attempt_move_detection(
+                legacy_main.MIN_STABLE_FRAME_SAMPLES,
+                1,
             )
         )
 
@@ -160,6 +166,16 @@ class LegacyMoveDetectionTests(unittest.TestCase):
             ],
         )
 
+    def test_square_comparison_ignores_noise_near_a8_board_edge(self) -> None:
+        reference = np.zeros((600, 600, 3), dtype=np.uint8)
+        current = reference.copy()
+        current[10:18, 8:28] = 255
+
+        self.assertNotIn(
+            legacy_main.square_to_changed_index(chess.parse_square("a8")),
+            legacy_main.find_changed_squares(reference, current),
+        )
+
     def test_changed_square_diagnostic_uses_algebraic_names(self) -> None:
         self.assertEqual(
             legacy_main.format_changed_squares([36, 52]),
@@ -215,6 +231,67 @@ class LegacyMoveDetectionTests(unittest.TestCase):
                 [chess.Move.from_uci("e2e4")],
             )
 
+    def test_undo_false_rook_move_allows_the_intended_bishop_move(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board()
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            opening_moves = (
+                "e2e4",
+                "e7e5",
+                "g1f3",
+                "b8c6",
+                "f1c4",
+                "g8f6",
+                "e1g1",
+                "f8e7",
+                "b1c3",
+                "e8g8",
+                "d2d3",
+                "d7d5",
+                "e4d5",
+                "c6d4",
+                "f3d4",
+                "e5d4",
+                "c3e2",
+                "c7c5",
+                "c4b3",
+                "b7b6",
+                "a2a4",
+            )
+            for uci in opening_moves:
+                legacy_main.board.push_uci(uci)
+                legacy_main.update_pgn(uci, legacy_main.board.result())
+
+            rook_move_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in ("a8", "b8")
+            ]
+            self.assertEqual(
+                legacy_main.process_move(rook_move_indices),
+                "a8b8",
+            )
+
+            self.assertEqual(legacy_main.undo_last_move(), "a8b8")
+            self.assertTrue(legacy_main.board.turn == chess.BLACK)
+            self.assertEqual(
+                legacy_main.board.piece_at(chess.parse_square("a8")),
+                chess.Piece(chess.ROOK, chess.BLACK),
+            )
+
+            bishop_move_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in ("c8", "b7")
+            ]
+            self.assertEqual(
+                legacy_main.process_move(bishop_move_indices),
+                "c8b7",
+            )
+
+            with open(legacy_main.filename, encoding="utf-8") as pgn_file:
+                game = chess.pgn.read_game(pgn_file)
+            self.assertEqual(game.end().san(), "Bb7")
+            self.assertEqual(game.end().board().turn, chess.WHITE)
+
     def test_legal_move_matches_with_two_extra_stable_squares(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             legacy_main.board = chess.Board()
@@ -238,6 +315,52 @@ class LegacyMoveDetectionTests(unittest.TestCase):
 
         with patch.object(legacy_main, "update_pgn"):
             self.assertEqual(legacy_main.process_move(changed_indices), "f1c4")
+
+    def test_weak_a8_noise_does_not_advance_the_turn(self) -> None:
+        legacy_main.board = chess.Board()
+        moves = (
+            "d2d4",
+            "d7d5",
+            "c2c4",
+            "e7e6",
+            "b1c3",
+            "g8f6",
+            "c1g5",
+            "h7h6",
+            "g5h4",
+            "b8c6",
+            "g1f3",
+            "d5c4",
+            "e2e4",
+            "b7b5",
+            "a2a4",
+        )
+        for move in moves:
+            legacy_main.board.push_uci(move)
+        changed_indices = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in ("a8", "b8")
+        ]
+        weak_scores = {
+            legacy_main.square_to_changed_index(chess.parse_square("a8")): 15.0,
+            legacy_main.square_to_changed_index(chess.parse_square("b8")): 17.0,
+        }
+
+        self.assertIsNone(
+            legacy_main.process_move(changed_indices, weak_scores)
+        )
+        self.assertEqual(legacy_main.board.turn, chess.BLACK)
+
+        strong_scores = {
+            legacy_main.square_to_changed_index(chess.parse_square("a8")): 34.0,
+            legacy_main.square_to_changed_index(chess.parse_square("b8")): 31.0,
+        }
+        with patch.object(legacy_main, "update_pgn"):
+            self.assertEqual(
+                legacy_main.process_move(changed_indices, strong_scores),
+                "a8b8",
+            )
+        self.assertEqual(legacy_main.board.turn, chess.WHITE)
 
     def test_black_kingside_castling_matches_its_four_changed_squares(self) -> None:
         legacy_main.board = chess.Board()
@@ -267,6 +390,69 @@ class LegacyMoveDetectionTests(unittest.TestCase):
         )
         self.assertEqual(
             legacy_main.board.piece_at(chess.parse_square("f8")),
+            chess.Piece(chess.ROOK, chess.BLACK),
+        )
+
+    def test_white_queenside_castling_moves_king_and_rook(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.board = chess.Board(
+                "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"
+            )
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            changed_indices = [
+                legacy_main.square_to_changed_index(chess.parse_square(square))
+                for square in ("e1", "c1", "a1", "d1")
+            ]
+            square_scores = {
+                index: 32.0 for index in changed_indices
+            }
+            game = chess.pgn.Game()
+            game.setup(legacy_main.board)
+            with open(legacy_main.filename, "w", encoding="utf-8") as pgn_file:
+                pgn_file.write(str(game))
+
+            self.assertEqual(
+                legacy_main.process_move(changed_indices, square_scores),
+                "e1c1",
+            )
+
+            with open(legacy_main.filename, encoding="utf-8") as pgn_file:
+                game = chess.pgn.read_game(pgn_file)
+            self.assertEqual(game.end().san(), "O-O-O")
+
+        self.assertEqual(
+            legacy_main.board.piece_at(chess.parse_square("c1")),
+            chess.Piece(chess.KING, chess.WHITE),
+        )
+        self.assertEqual(
+            legacy_main.board.piece_at(chess.parse_square("d1")),
+            chess.Piece(chess.ROOK, chess.WHITE),
+        )
+
+    def test_black_queenside_castling_moves_king_and_rook(self) -> None:
+        legacy_main.board = chess.Board(
+            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"
+        )
+        changed_indices = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in ("e8", "c8", "a8", "d8")
+        ]
+        square_scores = {
+            index: 32.0 for index in changed_indices
+        }
+
+        with patch.object(legacy_main, "update_pgn"):
+            self.assertEqual(
+                legacy_main.process_move(changed_indices, square_scores),
+                "e8c8",
+            )
+
+        self.assertEqual(
+            legacy_main.board.piece_at(chess.parse_square("c8")),
+            chess.Piece(chess.KING, chess.BLACK),
+        )
+        self.assertEqual(
+            legacy_main.board.piece_at(chess.parse_square("d8")),
             chess.Piece(chess.ROOK, chess.BLACK),
         )
 
@@ -354,26 +540,87 @@ class LegacyMoveDetectionTests(unittest.TestCase):
                 "e5d4",
             )
 
-    def test_three_extra_squares_do_not_override_the_noise_limit(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            legacy_main.board = chess.Board("k4r2/8/8/8/8/8/8/4K3 b - - 0 1")
-            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
-            changed_squares = ("f8", "g8", "h8", "g7", "h7")
-            changed_indices = [
-                legacy_main.square_to_changed_index(chess.parse_square(square))
-                for square in changed_squares
-            ]
-            square_scores = {
-                legacy_main.square_to_changed_index(chess.parse_square("f8")): 36.0,
-                legacy_main.square_to_changed_index(chess.parse_square("h8")): 34.0,
-                legacy_main.square_to_changed_index(chess.parse_square("g8")): 21.0,
-                legacy_main.square_to_changed_index(chess.parse_square("g7")): 18.0,
-                legacy_main.square_to_changed_index(chess.parse_square("h7")): 15.0,
-            }
+    def test_bishop_h4_is_matched_with_three_weaker_noise_squares(self) -> None:
+        legacy_main.board = chess.Board()
+        moves = (
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "e1g1", "f8e7",
+            "b1c3", "e8g8", "d2d3", "d7d5", "e4d5", "c6d4", "f3d4", "e5d4",
+            "c3e2", "c7c5", "c4b3", "b7b6", "a2a4", "c8b7", "b3a2", "f6d5",
+            "a2d5", "b7d5", "e2g3", "e7f6", "c1f4", "d5b7", "f1e1", "d8d5",
+            "f2f3",
+        )
+        for move in moves:
+            legacy_main.board.push_uci(move)
+        changed_squares = ("a8", "b8", "c8", "f6", "h4")
+        changed_indices = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in changed_squares
+        ]
+        square_scores = {
+            legacy_main.square_to_changed_index(chess.parse_square("a8")): 16.0,
+            legacy_main.square_to_changed_index(chess.parse_square("b8")): 15.0,
+            legacy_main.square_to_changed_index(chess.parse_square("c8")): 13.0,
+            legacy_main.square_to_changed_index(chess.parse_square("f6")): 42.0,
+            legacy_main.square_to_changed_index(chess.parse_square("h4")): 39.0,
+        }
 
-            self.assertIsNone(
-                legacy_main.process_move(changed_indices, square_scores)
+        with patch.object(legacy_main, "update_pgn"):
+            self.assertEqual(
+                legacy_main.process_move(changed_indices, square_scores),
+                "f6h4",
             )
+
+    def test_noise_without_the_piece_origin_does_not_match_a_move(self) -> None:
+        legacy_main.board = chess.Board()
+        legacy_main.board.push_uci("e2e4")
+        legacy_main.board.push_uci("e7e5")
+        changed_squares = ("a8", "b8", "d8", "e8", "f8", "g8", "f3")
+        changed_indices = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in changed_squares
+        ]
+        square_scores = {
+            legacy_main.square_to_changed_index(chess.parse_square("a8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("b8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("d8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("e8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("f8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("g8")): 20.0,
+            legacy_main.square_to_changed_index(chess.parse_square("f3")): 42.0,
+            legacy_main.square_to_changed_index(chess.parse_square("g1")): 5.0,
+        }
+
+        self.assertIsNone(
+            legacy_main.process_move(changed_indices, square_scores)
+        )
+
+    def test_strong_noise_squares_do_not_override_the_move_signal(self) -> None:
+        legacy_main.board = chess.Board()
+        moves = (
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "e1g1", "f8e7",
+            "b1c3", "e8g8", "d2d3", "d7d5", "e4d5", "c6d4", "f3d4", "e5d4",
+            "c3e2", "c7c5", "c4b3", "b7b6", "a2a4", "c8b7", "b3a2", "f6d5",
+            "a2d5", "b7d5", "e2g3", "e7f6", "c1f4", "d5b7", "f1e1", "d8d5",
+            "f2f3",
+        )
+        for move in moves:
+            legacy_main.board.push_uci(move)
+        changed_squares = ("a8", "b8", "c8", "f6", "h4")
+        changed_indices = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in changed_squares
+        ]
+        square_scores = {
+            legacy_main.square_to_changed_index(chess.parse_square("a8")): 45.0,
+            legacy_main.square_to_changed_index(chess.parse_square("b8")): 44.0,
+            legacy_main.square_to_changed_index(chess.parse_square("c8")): 43.0,
+            legacy_main.square_to_changed_index(chess.parse_square("f6")): 42.0,
+            legacy_main.square_to_changed_index(chess.parse_square("h4")): 41.0,
+        }
+
+        self.assertIsNone(
+            legacy_main.process_move(changed_indices, square_scores)
+        )
 
     def test_stronger_changed_squares_resolve_extra_square_tie(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
