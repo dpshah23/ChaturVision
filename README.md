@@ -1,57 +1,143 @@
 # ChaturVision
 
-ChaturVision turns physical chess games into legal digital moves and PGN records. It combines computer vision, `python-chess`, Stockfish analysis, a camera-based desktop app, and a small Django dashboard/API.
+**Turn a physical chess game into a digital game — and save it as PGN.**
 
-> **Project status:** The computer-vision detectors are heuristic prototypes. Camera angle, lighting, board layout, and piece appearance affect detection. Check generated moves and PGNs against the physical game.
+ChaturVision is a camera-based chess digitization project that observes a physical chessboard, reconstructs candidate moves from visual changes, validates those moves against chess rules, and records the game in Portable Game Notation (PGN).
 
-## Table of contents
+It combines **Python, OpenCV, NumPy, `python-chess`, Stockfish, Tkinter, Pygame, and Django**. The goal is to make digital chess recording possible with an ordinary physical chessboard and a camera, without requiring specialised electronic chess hardware.
 
-- [Overview](#overview)
-- [Features](#features)
+> **Project status:** The computer-vision detectors are heuristic prototypes, not a trained piece-recognition model. Camera angle, lighting, board layout, piece appearance, glare, shadows, and hand occlusion can affect detection. Review generated moves and PGNs against the physical game. The desktop application and reusable pipeline have different camera workflows.
+
+---
+
+## Contents
+
+- [Highlights](#highlights)
+- [How it works](#how-it-works)
+- [Project components](#project-components)
+- [Technology stack](#technology-stack)
 - [Requirements](#requirements)
 - [Installation](#installation)
-- [Run the camera desktop app](#run-the-camera-desktop-app)
-- [Run the live CV pipeline](#run-the-live-cv-pipeline)
+- [Run the desktop application](#run-the-desktop-application)
+- [Run the reusable live CV pipeline](#run-the-reusable-live-cv-pipeline)
 - [Run the Django dashboard and API](#run-the-django-dashboard-and-api)
+- [API reference](#api-reference)
 - [Configuration](#configuration)
-- [Tests](#tests)
+- [Testing](#testing)
 - [Build a Windows executable](#build-a-windows-executable)
 - [Project structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
-- [Limitations and distribution](#limitations-and-distribution)
+- [Known limitations](#known-limitations)
+- [Release](#release)
+- [License](#license)
 
-## Overview
+## Highlights
 
-There are three ways to use the project:
+- Camera-based physical chessboard tracking using a webcam or phone-camera stream.
+- Perspective correction to map the board into a regular top-down representation.
+- Frame-difference and board-square change detection to identify candidate moves.
+- Move reconstruction using visual changes and chess-position constraints.
+- Chess-rule handling, including castling and en passant in the reusable pipeline.
+- PGN generation for storing games in a widely supported chess notation format.
+- Stockfish UCI evaluation and chess analysis.
+- Desktop interface with a digital board, player names, evaluation display, and checkmate notice.
+- Django dashboard and API for PGN upload, parsing, and analysis.
+- Automated tests for core move, camera, and PGN behaviour.
 
-1. **Camera desktop app** — the legacy Tkinter/Pygame app in `Vision Board Anlaysis/`. It displays a digital board, detects moves from a phone camera feed, shows Stockfish evaluation, and writes a PGN.
-2. **Live CV pipeline** — the reusable `chaturvision` Python pipeline. It reads a camera or video source, detects a board, validates candidate moves, and prints accepted moves and evaluations.
-3. **Django dashboard/API** — a local web interface for uploading PGNs and viewing analysis metrics.
+## How it works
 
-These are separate entry points and have different camera workflows. The desktop app uses four manually selected board corners; the reusable pipeline attempts to detect the board automatically.
+1. **Capture frames:** Read video from a webcam or a reachable phone-camera stream.
+2. **Calibrate or locate the board:** The desktop application uses four manually selected board corners. The reusable pipeline attempts automatic board detection.
+3. **Correct perspective:** Transform the selected board region into a regular grid for analysis.
+4. **Compare board states:** Inspect changes between frames and board-square regions to find candidate source and destination squares.
+5. **Reconstruct and validate:** Compare candidate changes with the current chess position and legal moves. `python-chess` provides chess rules and move handling.
+6. **Update the digital game:** Apply an accepted move and append it to the current game record.
+7. **Analyse and save:** Use Stockfish for engine evaluation and save the game as PGN.
 
-## Features
+**Piece recognition approach:** ChaturVision does not use a trained model to classify every chess piece. Its move detector relies on image changes and legal-move matching against the current game state.
 
-- Perspective correction and board-square change detection.
-- Move validation, including special-move handling in the reusable pipeline.
-- PGN generation and Stockfish UCI evaluation.
-- Desktop checkmate notice with the winner's player name.
-- Desktop Stockfish evaluation bar.
-- PGN result headers updated when a game ends.
-- Django endpoints for PGN upload and analysis.
+## Project components
+
+ChaturVision currently provides three separate entry points. They share the same overall goal but do not use identical camera workflows.
+
+### 1. Camera desktop application
+
+Location: `Vision Board Anlaysis/`
+
+The Tkinter/Pygame desktop application:
+
+- Displays a digital chessboard.
+- Reads a phone-camera stream.
+- Uses four manually selected board corners for perspective mapping.
+- Detects likely moves from changes in the camera view.
+- Displays Stockfish evaluation.
+- Records games as PGN.
+- Displays a checkmate notice with the winner's player name.
+- Updates the PGN result header when a game ends.
+
+### 2. Reusable live computer-vision pipeline
+
+Location: `chaturvision/`
+
+The reusable Python pipeline:
+
+- Reads from a camera index or video file.
+- Attempts to detect the board automatically.
+- Processes frames and detects candidate board changes.
+- Reconstructs and validates candidate moves.
+- Handles special moves supported by the pipeline.
+- Prints accepted moves and their evaluations in the terminal.
+
+### 3. Django dashboard and API
+
+Location: `backend/`
+
+The local Django application provides:
+
+- A dashboard for working with PGN files.
+- PGN upload and parsing.
+- Main-line move extraction.
+- PGN analysis metrics, including ACPL, move evaluations, move quality, and critical positions.
+
+The current Django configuration uses SQLite and development settings. It is intended for local use, not public production hosting.
+
+## Technology stack
+
+| Technology | Purpose |
+|---|---|
+| **Python 3.10+** | Primary language for the vision pipeline, desktop application, chess workflow, and backend integration. |
+| **OpenCV** | Camera capture and image processing; board-region handling, perspective correction, and frame/square change detection. |
+| **NumPy** | Numerical array and image operations used by the vision pipeline. |
+| **`python-chess`** | Chess position representation, legal move generation and validation, move application, PGN handling, and UCI engine communication. |
+| **Stockfish** | UCI chess engine used for position evaluation and chess analysis. |
+| **Tkinter** | Desktop application windows and input controls. |
+| **Pygame** | Desktop board interface and piece rendering. |
+| **Django** | Local dashboard and HTTP API for PGN upload and analysis. |
+| **SQLite** | Default database for the Django development configuration. |
+| **PyInstaller** | Packaging the desktop application as a Windows executable. |
+| **`unittest`** | Automated test execution. |
+
+### Languages and formats
+
+- **Python:** Main application and backend language.
+- **HTML / Django templates:** Dashboard presentation.
+- **PGN (Portable Game Notation):** Text format used to record chess games. PGN is a data format, not a programming language.
+- **UCI (Universal Chess Interface):** Protocol used to communicate with Stockfish.
 
 ## Requirements
 
-- Python 3.10 or newer (Python 3.12 is used for development).
-- Windows is recommended for the desktop app and bundled executable.
+- Python **3.10 or newer**. Python 3.12 is used for development.
+- Windows is recommended for the desktop application and bundled executable.
 - A webcam or reachable phone-camera stream.
-- An AVX2-capable CPU for the bundled Windows Stockfish executable. A different compatible Stockfish binary can be selected for the reusable pipeline.
+- A physical chessboard with a visible playable board area.
+- An **AVX2-capable CPU** for the bundled Windows Stockfish executable.
+- A compatible Stockfish binary can be supplied to the reusable pipeline if the bundled binary is unsuitable.
 
-Python dependencies are listed in [`requirements.txt`](requirements.txt). The bundled Stockfish executable is in `Vision Board Anlaysis/stockfish/`.
+Python dependencies are listed in [`requirements.txt`](requirements.txt). The bundled Stockfish executable and its accompanying files are in `Vision Board Anlaysis/stockfish/`.
 
 ## Installation
 
-From the repository root, create a virtual environment and install the dependencies:
+Run from the repository root in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -59,9 +145,9 @@ py -3.12 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-If the Python launcher does not have Python 3.12 registered, use another installed Python 3.10+ version with `-m venv .venv`.
+If Python 3.12 is not registered with the Python launcher, use another installed Python 3.10+ version with `-m venv .venv`, then install the requirements using the virtual environment's Python executable.
 
-## Run the camera desktop app
+## Run the desktop application
 
 From the repository root in PowerShell:
 
@@ -71,16 +157,26 @@ Push-Location 'Vision Board Anlaysis'
 Pop-Location
 ```
 
+### Desktop setup
+
 1. Enter the White and Black player names.
-2. Set up the physical board in the standard starting position, with White's back rank at the bottom of the digital board.
-3. Click the playable board's corners in this order: **top-left, top-right, bottom-right, bottom-left**.
-4. Keep the camera and pieces still while the app captures its baseline. Make legal moves and allow the board to settle after each move.
+2. Set up the physical board in the standard starting position.
+3. Ensure White's back rank is at the bottom of the digital board.
+4. Click the four playable-board corners in this order: **top-left, top-right, bottom-right, bottom-left**.
+5. Keep the camera and pieces still while the application captures its baseline.
+6. Make legal moves and allow the board to settle after each move.
 
-The app's current camera URL is `https://192.168.1.4:4343/video`. If the phone's address or port changes, update the `url` value in `Vision Board Anlaysis/main.py` before running or rebuilding. The phone and computer must be able to reach each other over the network.
+The desktop application's phone-camera URL is currently configured in `Vision Board Anlaysis/main.py`:
 
-Moves are recorded to a PGN in the app's working directory. When checkmate is detected, the board displays the winner's name and the PGN result is set to `1-0` or `0-1`.
+```text
+https://192.168.1.4:4343/video
+```
 
-## Run the live CV pipeline
+If the phone's address or port changes, update the `url` value in that file before running or rebuilding. The phone and computer must be able to communicate over the network.
+
+Moves are recorded to a PGN file in the application's working directory. When checkmate is detected, the application displays the winner's name and updates the PGN result to `1-0` or `0-1`.
+
+## Run the reusable live CV pipeline
 
 From the repository root:
 
@@ -88,14 +184,13 @@ From the repository root:
 & .\.venv\Scripts\python.exe -m chaturvision.run_live --source 0
 ```
 
-Options:
-
 | Option | Default | Description |
-| --- | --- | --- |
-| `--source` | `0` | Camera index or video file path. Examples: `1` or `.\recording.mp4`. |
-| `--stockfish` | Bundled Windows engine path | Optional path to a Stockfish executable. |
+|---|---:|---|
+| `--source` | `0` | Camera index or video file path, for example `1` or `.
+ecording.mp4`. |
+| `--stockfish` | Bundled Windows engine path | Optional path to a compatible Stockfish executable. |
 
-Press **Q** in the OpenCV window to stop. Accepted moves and their evaluation are printed in the terminal.
+Press **Q** in the OpenCV window to stop. Accepted moves and their evaluations are printed in the terminal.
 
 ## Run the Django dashboard and API
 
@@ -105,36 +200,46 @@ Start the development server from the repository root:
 & .\.venv\Scripts\python.exe backend\manage.py runserver 127.0.0.1:8000
 ```
 
-Open the dashboard at <http://127.0.0.1:8000/api/>. The server uses SQLite and Django's development configuration.
+Open the dashboard at:
 
-### API endpoints
+```text
+http://127.0.0.1:8000/api/
+```
 
-All PGN uploads use `multipart/form-data` with a file field named `pgn`.
+The server uses SQLite and Django's development configuration. Do not expose this development server directly to the public internet.
+
+## API reference
+
+PGN upload endpoints accept `multipart/form-data` with a file field named `pgn`.
 
 | Method | Endpoint | Purpose |
-| --- | --- | --- |
+|---|---|---|
 | `GET` | `/api/health/` | Returns a simple health status. |
 | `POST` | `/api/upload-pgn/` | Parses a PGN and returns its main-line moves as UCI plus a move count. |
-| `POST` | `/api/analyze-pgn/` | Analyzes the PGN and returns ACPL, move evaluations, move quality, and critical positions. |
+| `POST` | `/api/analyze-pgn/` | Analyses the PGN and returns ACPL, move evaluations, move quality, and critical positions. |
 
-Example requests from PowerShell:
+Example PowerShell requests:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/api/health/
+
 curl.exe -F "pgn=@.\game.pgn" http://127.0.0.1:8000/api/upload-pgn/
+
 curl.exe -F "pgn=@.\game.pgn" http://127.0.0.1:8000/api/analyze-pgn/
 ```
 
-The upload handlers read PGNs in memory; they do not save uploaded files.
+The current upload handlers read PGN files in memory; they do not persist uploaded files.
 
 ## Configuration
 
-- **Legacy desktop camera:** camera URL is currently set in `Vision Board Anlaysis/main.py`.
-- **Bundled Stockfish:** `Vision Board Anlaysis/stockfish/stockfish-windows-x86-64-avx2.exe`.
-- **Reusable pipeline defaults:** board size, frame history, detector thresholds, and default Stockfish path are in `chaturvision/config/`.
-- **Django:** development settings are in `backend/backend/settings.py`; the default database is SQLite.
+| Component | Configuration |
+|---|---|
+| Desktop camera stream | URL is set in `Vision Board Anlaysis/main.py`. |
+| Bundled Stockfish | `Vision Board Anlaysis/stockfish/stockfish-windows-x86-64-avx2.exe`. |
+| Reusable pipeline | Board size, frame history, detector thresholds, and default Stockfish path are in `chaturvision/config/`. |
+| Django | Development settings are in `backend/backend/settings.py`; default database is SQLite. |
 
-## Tests
+## Testing
 
 Run the complete test suite from the repository root:
 
@@ -142,31 +247,66 @@ Run the complete test suite from the repository root:
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests cover move validation and reconstruction, camera geometry and stability, PGN results, and core pipeline behavior. They do not replace testing with the physical camera and board.
+The tests cover move validation and reconstruction, camera geometry and stability, PGN results, and core pipeline behaviour. Automated tests do not replace testing with the actual physical board and camera.
 
 ## Build a Windows executable
 
-The following builds the legacy camera desktop app as a single-file Windows executable. From the repository root:
+Install PyInstaller:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m pip install pyinstaller
+```
+
+Build the legacy camera desktop app as a single-file Windows executable:
+
+```powershell
 & .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onefile --windowed --name ChaturVision --collect-all pygame --add-data "Vision Board Anlaysis\pieces;pieces" --add-data "Vision Board Anlaysis\stockfish\stockfish-windows-x86-64-avx2.exe;stockfish" "Vision Board Anlaysis\main.py"
 ```
 
-The output is `dist\ChaturVision.exe`. It includes Python dependencies, piece images, and Stockfish, so Python does not need to be installed on the target computer. The one-file build is large and extracts bundled files when it starts. The target CPU must support AVX2, and the configured phone-camera URL must be reachable.
+Output:
 
-For troubleshooting a packaged app, remove `--windowed` from the build command to keep a console window visible. Build on Windows for Windows; PyInstaller does not cross-compile executables for another operating system.
+```text
+dist\ChaturVision.exe
+```
+
+The executable includes the Python application dependencies, piece images, and Stockfish. Python does not need to be installed on the target computer. The one-file build is large and extracts bundled files at startup.
+
+- Build on Windows for Windows; PyInstaller does not cross-compile executables for another operating system.
+- The target CPU must support AVX2 for the bundled Stockfish binary.
+- The configured phone-camera URL must be reachable.
+- For troubleshooting, remove `--windowed` to keep a console window visible.
+- Review third-party licence terms before redistributing a packaged build.
 
 ## Project structure
 
+```text
+ChaturVision/
+├── chaturvision/
+│   ├── config/
+│   └── run_live.py
+├── backend/
+│   ├── manage.py
+│   └── backend/
+├── Vision Board Anlaysis/
+│   ├── main.py
+│   ├── pieces/
+│   └── stockfish/
+├── tests/
+├── requirements.txt
+├── README.md
+├── LICENSE
+└── CHANGELOG.md
+```
+
 | Path | Contents |
-| --- | --- |
+|---|---|
 | `chaturvision/` | Reusable vision, camera, chess rules, PGN, and analysis code. |
 | `chaturvision/run_live.py` | CLI entry point for the reusable live pipeline. |
+| `chaturvision/config/` | Pipeline configuration, including board and detector settings. |
 | `backend/` | Django project, dashboard template, and PGN API. |
-| `Vision Board Anlaysis/main.py` | Legacy camera desktop app and PGN workflow. |
-| `Vision Board Anlaysis/pieces/` | Piece images used by the desktop app. |
-| `Vision Board Anlaysis/stockfish/` | Bundled Windows Stockfish executable and its license files. |
+| `Vision Board Anlaysis/main.py` | Desktop application and PGN workflow. |
+| `Vision Board Anlaysis/pieces/` | Piece images used by the desktop application. |
+| `Vision Board Anlaysis/stockfish/` | Bundled Windows Stockfish executable and associated licence files. |
 | `tests/` | Unit and integration-style tests. |
 | `requirements.txt` | Python runtime dependencies. |
 
@@ -174,26 +314,43 @@ For troubleshooting a packaged app, remove `--windowed` from the build command t
 
 ### Camera feed is unavailable
 
-- Confirm the phone-camera app is streaming and both devices are on a network that permits access between them.
+- Confirm that the phone-camera application is streaming.
+- Confirm that both devices are on a network that permits communication.
 - Check that the configured URL and port match the phone's current address.
-- For the desktop app, run the source from PowerShell to see diagnostic output.
+- Run the desktop application from PowerShell to inspect diagnostic output.
 
 ### Board tracking is lost or a move is rejected
 
 - Recalibrate by right-clicking the camera preview, then select all four playable-board corners clockwise from the top-left.
-- Keep the full board visible, minimize glare and shadows, and wait for the pieces and camera to settle before moving again.
-- Confirm the physical position matches the digital board and that the move is legal.
+- Keep the full board visible.
+- Minimize glare and hard shadows.
+- Wait for the camera and pieces to settle before moving again.
+- Confirm that the physical position matches the digital board and that the move is legal.
 
 ### Stockfish does not start
 
-- Confirm the bundled executable exists and that the computer's CPU supports AVX2.
-- For the reusable pipeline, pass a compatible engine path with `--stockfish`.
-- For a packaged executable, rebuild after changing the engine binary or its location.
+- Confirm that the bundled executable exists.
+- Confirm that the computer's CPU supports AVX2.
+- For the reusable pipeline, provide a compatible engine path with `--stockfish`.
+- Rebuild the packaged executable after changing the engine binary or its location.
 
-## Limitations and distribution
+## Known limitations
 
-Move detection relies on image changes and legal-move matching; it is not a trained piece-recognition model. Camera position, lighting, board colors, pieces, and hand occlusion can affect results. Review the PGN after a game.
+- Detection is heuristic and is not based on a trained piece-recognition model.
+- Camera angle, perspective, lighting, glare, shadows, board colours, piece appearance, and hand occlusion can affect detection.
+- The desktop application requires manual selection of the four board corners.
+- The reusable pipeline's automatic board detection may behave differently from the desktop application's manually calibrated workflow.
+- A detected visual change is a candidate move, not proof of the player's physical action. Review the generated PGN after a game.
+- The Django configuration is for local development and is not production-hardened.
 
-The Django settings are intended for local development, not public production hosting. In particular, do not expose the development server directly to the internet; configure production security settings before deployment.
+## Release
 
-The executable bundles third-party Python packages and Stockfish. Review the relevant dependency and Stockfish license files before redistributing a built executable.
+The first public release is **ChaturVision v1.0.0**.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes. Version 1.0.0 documents the current desktop workflow, reusable live CV pipeline, and local Django PGN dashboard/API.
+
+## License
+
+ChaturVision is released under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+
+The MIT License applies to the ChaturVision project code authored by the copyright holder. Third-party dependencies, Stockfish, bundled assets, and other included components remain subject to their respective licences. Review those licences before redistributing a packaged build.
