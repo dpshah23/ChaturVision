@@ -19,6 +19,9 @@ SPEC.loader.exec_module(legacy_main)
 
 
 class LegacyMoveDetectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        legacy_main.game_over_reason = None
+
     def test_resource_path_resolves_piece_assets_from_app_directory(self) -> None:
         self.assertTrue(
             legacy_main.resource_path("pieces", "white-king.png").is_file()
@@ -202,22 +205,38 @@ class LegacyMoveDetectionTests(unittest.TestCase):
     def test_checkmate_result_is_written_to_pgn(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             legacy_main.board = chess.Board()
+            legacy_main.game_over_reason = None
+            legacy_main.last_move_changed_squares = set()
             legacy_main.filename = str(Path(temp_dir) / "game.pgn")
             moves = ("e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "h7h6", "h5f7")
 
             for uci in moves:
-                legacy_main.board.push_uci(uci)
-                legacy_main.update_pgn(uci, legacy_main.board.result())
+                move = chess.Move.from_uci(uci)
+                next_position = legacy_main.board.copy(stack=False)
+                next_position.push(move)
+                changed_squares = [
+                    legacy_main.square_to_changed_index(square)
+                    for square in chess.SQUARES
+                    if legacy_main.board.piece_at(square)
+                    != next_position.piece_at(square)
+                ]
+                self.assertEqual(
+                    legacy_main.process_move(changed_squares),
+                    uci,
+                )
 
             with open(legacy_main.filename, encoding="utf-8") as pgn_file:
                 game = chess.pgn.read_game(pgn_file)
 
             self.assertEqual(game.headers["Result"], "1-0")
             self.assertTrue(game.end().board().is_checkmate())
+            self.assertEqual(game.headers["Termination"], "checkmate")
+            self.assertIn("Checkmate", legacy_main.game_over_reason)
 
     def test_legal_move_is_written_once_and_duplicate_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             legacy_main.board = chess.Board()
+            legacy_main.game_over_reason = None
             legacy_main.filename = str(Path(temp_dir) / "game.pgn")
 
             self.assertEqual(legacy_main.process_move([36, 52]), "e2e4")
@@ -231,9 +250,66 @@ class LegacyMoveDetectionTests(unittest.TestCase):
                 [chess.Move.from_uci("e2e4")],
             )
 
+    def test_black_pawn_move_is_rejected_when_white_is_to_move(self) -> None:
+        legacy_main.board = chess.Board("7k/5Q2/p7/8/8/8/8/6K1 w - - 0 1")
+        legacy_main.game_over_reason = None
+        changed_squares = [
+            legacy_main.square_to_changed_index(chess.parse_square(square))
+            for square in ("a5", "a4")
+        ]
+
+        self.assertIsNone(legacy_main.process_move(changed_squares))
+
+    def test_threefold_and_fifty_move_draw_claims_are_detected(self) -> None:
+        repeated_position = chess.Board()
+        for _ in range(2):
+            for move in ("g1f3", "g8f6", "f3g1", "f6g8"):
+                repeated_position.push_uci(move)
+        self.assertEqual(
+            legacy_main.claimable_draw_reason(repeated_position),
+            "Threefold repetition",
+        )
+
+        fifty_move_position = chess.Board(
+            "4k3/8/8/8/8/8/8/4K2R w - - 100 51"
+        )
+        self.assertEqual(
+            legacy_main.claimable_draw_reason(fifty_move_position),
+            "50-move rule",
+        )
+
+    def test_stalemate_has_a_draw_reason(self) -> None:
+        position = chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
+
+        self.assertTrue(position.is_stalemate())
+        self.assertEqual(
+            legacy_main.outcome_message(
+                position.outcome(),
+                "White",
+                "Black",
+            ),
+            "Stalemate - draw.",
+        )
+
+    def test_resignation_updates_pgn_result_and_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_main.filename = str(Path(temp_dir) / "game.pgn")
+            Path(legacy_main.filename).write_text(
+                str(chess.pgn.Game()),
+                encoding="utf-8",
+            )
+
+            legacy_main.finish_pgn("0-1", "resignation")
+
+            with open(legacy_main.filename, encoding="utf-8") as pgn_file:
+                game = chess.pgn.read_game(pgn_file)
+            self.assertEqual(game.headers["Result"], "0-1")
+            self.assertEqual(game.headers["Termination"], "resignation")
+
     def test_undo_false_rook_move_allows_the_intended_bishop_move(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             legacy_main.board = chess.Board()
+            legacy_main.game_over_reason = None
             legacy_main.filename = str(Path(temp_dir) / "game.pgn")
             opening_moves = (
                 "e2e4",

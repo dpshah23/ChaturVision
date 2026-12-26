@@ -1,4 +1,5 @@
 import tkinter as tk
+from tkinter import messagebox
 import chess
 import chess.pgn
 import chess.engine
@@ -34,6 +35,7 @@ last_move_changed_squares = set()
 white_player_name = "White"
 black_player_name = "Black"
 board_lock = threading.Lock()
+game_over_reason = None
 
 
 def resource_path(*parts):
@@ -155,8 +157,34 @@ def side_to_move_name(position):
     return "White" if position.turn == chess.WHITE else "Black"
 
 
+def outcome_message(outcome, white_name, black_name):
+    if outcome.termination == chess.Termination.CHECKMATE:
+        winner = white_name if outcome.winner == chess.WHITE else black_name
+        fallback = "White" if outcome.winner == chess.WHITE else "Black"
+        return f"Checkmate! {winner.strip() or fallback} wins."
+
+    messages = {
+        chess.Termination.STALEMATE: "Stalemate - draw.",
+        chess.Termination.INSUFFICIENT_MATERIAL: "Draw - insufficient material.",
+        chess.Termination.SEVENTYFIVE_MOVES: "Draw - 75-move rule.",
+        chess.Termination.FIVEFOLD_REPETITION: "Draw - fivefold repetition.",
+    }
+    return messages.get(
+        outcome.termination,
+        f"Game over - {outcome.termination.name.replace('_', ' ').lower()}.",
+    )
+
+
+def claimable_draw_reason(position):
+    if position.can_claim_threefold_repetition():
+        return "Threefold repetition"
+    if position.can_claim_fifty_moves():
+        return "50-move rule"
+    return None
+
+
 def process_move(changed_indices, square_scores=None, stale_changed_squares=None):
-    global last_move_changed_squares
+    global game_over_reason, last_move_changed_squares
 
     changed_squares = {
         changed_index_to_square(index) for index in changed_indices
@@ -166,6 +194,9 @@ def process_move(changed_indices, square_scores=None, stale_changed_squares=None
     stale_changed_squares = stale_changed_squares or set()
 
     with board_lock:
+        if game_over_reason is not None or board.is_game_over():
+            return None
+
         scored_moves = []
         for move in board.legal_moves:
             next_board = board.copy(stack=False)
@@ -236,8 +267,17 @@ def process_move(changed_indices, square_scores=None, stale_changed_squares=None
             for square in chess.SQUARES
             if board.piece_at(square) != previous_position.piece_at(square)
         }
-        result = board.result()
-        update_pgn(move.uci(), result)
+        outcome = board.outcome()
+        result = outcome.result() if outcome else "*"
+        termination = None
+        if outcome:
+            game_over_reason = outcome_message(
+                outcome,
+                white_player_name,
+                black_player_name,
+            )
+            termination = outcome.termination.name.replace("_", " ").lower()
+        update_pgn(move.uci(), result, termination)
 
     return move.uci()
 
@@ -325,7 +365,7 @@ def load_all_pieces():
         else:
             print(f"Image not found: {path}")
 
-def update_pgn(move, result):
+def update_pgn(move, result, termination=None):
     global filename
 
     if os.path.exists(filename):
@@ -342,6 +382,8 @@ def update_pgn(move, result):
         game.headers["Date"] = str(datetime.date.today())
 
     game.headers["Result"] = result
+    if termination:
+        game.headers["Termination"] = termination
     node = game.end()
     node = node.add_variation(chess.Move.from_uci(move))
 
@@ -351,8 +393,25 @@ def update_pgn(move, result):
     print(f"PGN updated with move: {move}")
 
 
+def finish_pgn(result, termination):
+    global filename
+
+    if filename is None or not os.path.exists(filename):
+        raise FileNotFoundError("The current game's PGN file is unavailable.")
+
+    with open(filename, "r", encoding="utf-8") as pgn_file:
+        game = chess.pgn.read_game(pgn_file)
+    if game is None:
+        raise ValueError("The current game's PGN could not be read.")
+
+    game.headers["Result"] = result
+    game.headers["Termination"] = termination
+    with open(filename, "w", encoding="utf-8") as pgn_file:
+        pgn_file.write(str(game))
+
+
 def undo_last_move():
-    global last_move_changed_squares
+    global game_over_reason, last_move_changed_squares
 
     with board_lock:
         if not board.move_stack:
@@ -373,7 +432,19 @@ def undo_last_move():
         node.parent.remove_variation(node)
         previous_position = board.copy(stack=True)
         previous_position.pop()
-        game.headers["Result"] = previous_position.result()
+        outcome = previous_position.outcome()
+        game.headers["Result"] = outcome.result() if outcome else "*"
+        game.headers.pop("Termination", None)
+        game_over_reason = None
+        if outcome:
+            game_over_reason = outcome_message(
+                outcome,
+                white_player_name,
+                black_player_name,
+            )
+            game.headers["Termination"] = (
+                outcome.termination.name.replace("_", " ").lower()
+            )
 
         with open(filename, "w", encoding="utf-8") as pgn_file:
             pgn_file.write(str(game))
@@ -479,6 +550,7 @@ def open_fullscreen_window():
         "error": None,
     }
     latest_fen = board.fen()
+    view_ply = {"value": len(board.move_stack)}
     evaluation_requested.set()
 
     def request_evaluation(position):
@@ -504,6 +576,7 @@ def open_fullscreen_window():
 
         with board_lock:
             position = board.copy(stack=False)
+            view_ply["value"] = min(view_ply["value"], len(board.move_stack))
         request_evaluation(position)
         with frame_lock:
             frame_state["message"] = (
@@ -512,12 +585,131 @@ def open_fullscreen_window():
                 "make or finish the intended move."
             )
 
+    def navigate_history(offset):
+        with board_lock:
+            move_count = len(board.move_stack)
+            new_ply = max(0, min(move_count, view_ply["value"] + offset))
+            view_ply["value"] = new_ply
+            position = board.copy(stack=True)
+            while len(position.move_stack) > new_ply:
+                position.pop()
+
+        with frame_lock:
+            frame_state["message"] = (
+                f"Showing move {new_ply} of {move_count}. "
+                f"{side_to_move_name(position)} to move."
+            )
+
+    def resign_game_from_ui():
+        global game_over_reason
+
+        with board_lock:
+            resigning_side = side_to_move_name(board)
+        if not messagebox.askyesno(
+            "Resign game",
+            f"Confirm that the current player ({resigning_side}) resigns?",
+            parent=new_window,
+        ):
+            return
+
+        with board_lock:
+            if game_over_reason is not None or board.is_game_over():
+                reason = game_over_reason or outcome_message(
+                    board.outcome(),
+                    white_player_name,
+                    black_player_name,
+                )
+                game_over_reason = reason
+            else:
+                resigning_color = board.turn
+                resigning_side = side_to_move_name(board)
+                winner_color = not resigning_color
+                resigning_name = (
+                    white_player_name
+                    if resigning_color == chess.WHITE
+                    else black_player_name
+                ).strip() or resigning_side
+                winner_name = (
+                    white_player_name
+                    if winner_color == chess.WHITE
+                    else black_player_name
+                ).strip() or ("White" if winner_color == chess.WHITE else "Black")
+                reason = f"{resigning_name} resigns. {winner_name} wins."
+                try:
+                    finish_pgn(
+                        "0-1" if resigning_color == chess.WHITE else "1-0",
+                        "resignation",
+                    )
+                except (OSError, ValueError) as exc:
+                    reason = f"Resignation failed: {exc}"
+                else:
+                    game_over_reason = reason
+
+        with frame_lock:
+            frame_state["message"] = reason
+
+    def claim_draw_from_ui():
+        global game_over_reason
+
+        with board_lock:
+            if game_over_reason is not None:
+                reason = game_over_reason
+            elif board.is_game_over():
+                reason = outcome_message(
+                    board.outcome(),
+                    white_player_name,
+                    black_player_name,
+                )
+                game_over_reason = reason
+            else:
+                draw_reason = claimable_draw_reason(board)
+                if draw_reason is None:
+                    reason = (
+                        "Draw unavailable: threefold repetition or the "
+                        "50-move rule cannot currently be claimed."
+                    )
+                else:
+                    reason = f"{draw_reason} claimed - draw."
+                    try:
+                        finish_pgn("1/2-1/2", draw_reason.lower())
+                    except (OSError, ValueError) as exc:
+                        reason = f"Draw claim failed: {exc}"
+                    else:
+                        game_over_reason = reason
+
+        with frame_lock:
+            frame_state["message"] = reason
+
+    back_button = tk.Button(
+        control_panel,
+        text="Back",
+        command=lambda: navigate_history(-1),
+    )
+    back_button.pack(side="left", padx=3, pady=4)
+    forward_button = tk.Button(
+        control_panel,
+        text="Forward",
+        command=lambda: navigate_history(1),
+    )
+    forward_button.pack(side="left", padx=3, pady=4)
     undo_button = tk.Button(
         control_panel,
         text="Undo last detected move",
         command=undo_move_from_ui,
     )
-    undo_button.pack(side="left", padx=6, pady=4)
+    undo_button.pack(side="left", padx=3, pady=4)
+    resign_button = tk.Button(
+        control_panel,
+        text="Resign",
+        command=resign_game_from_ui,
+    )
+    resign_button.pack(side="left", padx=3, pady=4)
+    draw_button = tk.Button(
+        control_panel,
+        text="Claim draw",
+        command=claim_draw_from_ui,
+    )
+    draw_button.pack(side="left", padx=3, pady=4)
 
     def stockfish_worker():
         try:
@@ -640,7 +832,7 @@ def open_fullscreen_window():
 
         while not stop_event.is_set():
             with board_lock:
-                game_over = board.is_game_over()
+                game_over = board.is_game_over() or game_over_reason is not None
             if game_over:
                 stop_event.wait(0.2)
                 continue
@@ -759,6 +951,8 @@ def open_fullscreen_window():
                 continue
 
             square_scores = get_square_change_scores(reference, candidate_frame)
+            with board_lock:
+                was_viewing_latest = view_ply["value"] == len(board.move_stack)
             move = process_move(
                 changed_indices,
                 square_scores,
@@ -772,13 +966,15 @@ def open_fullscreen_window():
                 reference = candidate_frame.copy()
                 with board_lock:
                     position = board.copy(stack=False)
-                winner_name = checkmate_winner_name(
-                    position,
-                    white_player_name,
-                    black_player_name,
-                )
-                if winner_name:
-                    message = f"Checkmate! {winner_name} wins."
+                    if was_viewing_latest:
+                        view_ply["value"] = len(board.move_stack)
+                outcome = position.outcome()
+                if outcome:
+                    message = outcome_message(
+                        outcome,
+                        white_player_name,
+                        black_player_name,
+                    )
                 else:
                     message = (
                         f"Recorded {move} in the PGN. "
@@ -786,6 +982,8 @@ def open_fullscreen_window():
                     )
                 request_evaluation(position)
             else:
+                with board_lock:
+                    completed_reason = game_over_reason
                 square_names = format_changed_squares(changed_indices)
                 square_scores = get_square_change_scores(
                     reference,
@@ -797,12 +995,15 @@ def open_fullscreen_window():
                 )
                 with board_lock:
                     side_to_move = side_to_move_name(board)
-                message = (
-                    f"{side_to_move} to move. Move rejected: "
-                    f"{len(changed_indices)} changed squares "
-                    f"({square_names}) stayed stable for {candidate_stable_count} frames; "
-                    f"no legal move matched (scores: {score_details})."
-                )
+                if completed_reason:
+                    message = completed_reason
+                else:
+                    message = (
+                        f"{side_to_move} to move. Move rejected: "
+                        f"{len(changed_indices)} changed squares "
+                        f"({square_names}) stayed stable for {candidate_stable_count} frames; "
+                        f"no legal move matched (scores: {score_details})."
+                    )
             with frame_lock:
                 frame_state["message"] = message
             candidate_frame = None
@@ -925,7 +1126,13 @@ def open_fullscreen_window():
                 pygame.draw.rect(screen, color, pygame.Rect(col * 75, row * 75, 75, 75))
 
         with board_lock:
-            board_snapshot = board.copy(stack=False)
+            board_snapshot = board.copy(stack=True)
+            move_count = len(board.move_stack)
+            viewed_ply = max(0, min(move_count, view_ply["value"]))
+            view_ply["value"] = viewed_ply
+            while len(board_snapshot.move_stack) > viewed_ply:
+                board_snapshot.pop()
+            terminal_reason = game_over_reason if viewed_ply == move_count else None
 
         for square in chess.SQUARES:
             piece = board_snapshot.piece_at(square)
@@ -935,22 +1142,17 @@ def open_fullscreen_window():
                     row, col = divmod(square, 8)
                     screen.blit(piece_images[piece_symbol], (col * 75, (7 - row) * 75))
 
-        winner_name = checkmate_winner_name(
-            board_snapshot,
-            white_player_name,
-            black_player_name,
-        )
-        if winner_name:
+        if terminal_reason:
             overlay = pygame.Surface((600, 112), pygame.SRCALPHA)
             overlay.fill((18, 20, 25, 225))
             screen.blit(overlay, (0, 244))
             title = checkmate_title_font.render(
-                "CHECKMATE",
+                "GAME OVER",
                 True,
                 pygame.Color(255, 210, 80),
             )
             winner = checkmate_winner_font.render(
-                f"{winner_name} wins",
+                terminal_reason,
                 True,
                 pygame.Color("white"),
             )

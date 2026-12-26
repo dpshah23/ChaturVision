@@ -41,6 +41,7 @@ It combines **Python, OpenCV, NumPy, `python-chess`, Stockfish, Tkinter, Pygame,
 - PGN generation for storing games in a widely supported chess notation format.
 - Stockfish UCI evaluation and chess analysis.
 - Desktop interface with a digital board, player names, evaluation display, and checkmate notice.
+- Desktop game controls for reviewing moves, resigning, and claiming threefold-repetition or 50-move draws; stalemate and other automatic endings are reported.
 - Django dashboard and API for PGN upload, parsing, and analysis.
 - Automated tests for core move, camera, and PGN behaviour.
 
@@ -175,6 +176,8 @@ https://192.168.1.4:4343/video
 If the phone's address or port changes, update the `url` value in that file before running or rebuilding. The phone and computer must be able to communicate over the network.
 
 Moves are recorded to a PGN file in the application's working directory. When checkmate is detected, the application displays the winner's name and updates the PGN result to `1-0` or `0-1`.
+
+Use **Back** and **Forward** to review recorded positions without changing the live game. **Resign** ends the game for the side to move. **Claim draw** is available when threefold repetition or the 50-move rule can be claimed; stalemate and automatic draw endings are detected after a move. The board and PGN record show the game-ending reason.
 
 ## Run the reusable live CV pipeline
 
