@@ -2,6 +2,16 @@
 
 All notable changes to ChaturVision are documented in this file.
 
+## [1.0.1] - 2026-12-26
+
+### Added
+- Back and Forward controls to review recorded positions without changing the live game.
+- Resign and Claim draw controls in the desktop application.
+- Threefold-repetition and 50-move-rule draw claims.
+- End-of-game messages for resignation, claimed draws, checkmate, stalemate, and other automatic endings.
+- PGN result and termination details for completed games.
+- Tests covering draw claims, stalemate, resignation results, and rejection of moves made out of turn.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

@@ -348,9 +348,9 @@ ChaturVision/
 
 ## Release
 
-The first public release is **ChaturVision v1.0.0**.
+The current release is **ChaturVision v1.0.1**.
 
-See [`CHANGELOG.md`](CHANGELOG.md) for release notes. Version 1.0.0 documents the current desktop workflow, reusable live CV pipeline, and local Django PGN dashboard/API.
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes. Version 1.0.2 adds desktop move-history navigation, resignation and draw-claim controls, and clearer game-ending reasons, including stalemate.
 
 ## License
 
